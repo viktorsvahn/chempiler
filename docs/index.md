@@ -94,6 +94,7 @@ existed will not load; delete them.
 | [13](tutorials/13_reactive_analysis.md) | Bond events, reaction windows, and peak environments |
 | [14](tutorials/14_plotting.md) | Plotting — `plot_rdf` with structure insets |
 | [15](tutorials/15_defect_transport.md) | Defect transport — OH⁻/H₃O⁺ identity, Grotthuss vs vehicular, diffusion |
+| [16](tutorials/16_visualisation.md) | Visualising structures — `show`, `view3d`, `plot_structure`, 2D drawing, colours |
 
 ## Package layout
 
@@ -119,6 +120,8 @@ src/chempiler/
   adf.py          adf
   tetrahedral.py  tetrahedral_order
   vanhove.py      van_hove, van_hove_heatmap (core shared with defect_van_hove)
+  view.py         show, view3d, plot_structure — 3D viewers and static figures
+  colours.py      ELEM_COLOR, elem_color, elem_radius, draw_atom_2d, draw_molecule_2d
   core/
     statistics.py   Block averaging
     diskcache.py    Shared cache_file plumbing for analysis results

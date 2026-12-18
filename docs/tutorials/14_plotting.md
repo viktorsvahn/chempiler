@@ -90,3 +90,4 @@ ax = plot_rdf(r, g, insets={
 
 - [03 — RDF](03_rdf.md): computing g(r) and n(r)
 - [13 — Reactive analysis](13_reactive_analysis.md): extracting structures at RDF peaks
+- [16 — Visualising structures](16_visualisation.md): 3D viewers and static structure figures in the same style
