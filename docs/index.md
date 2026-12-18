@@ -22,6 +22,52 @@ events = traj.bond_events()
 frames, boundary = traj.reaction_window("HO", segment=0, buffer=10)
 ```
 
+## Caching
+
+Two layers, both opt-in through a `cache_file` argument:
+
+- **Frames** — `traj.build(cache_file="run.h5")` writes the perception step to HDF5
+  ([01](tutorials/01_getting_started.md)). Everything downstream reads those frames.
+- **Results** — every analysis that loops over frames takes its own `cache_file`
+  (JSON, except the frame cache itself) and loads instead of recomputing on the
+  second call. A cache hit does not even load the frames.
+
+```python
+traj.build(cache_file="run.h5")
+
+r, g = traj.rdf("O", "O", cache_file="rdf_OO.json")     # computes, writes
+r, g = traj.rdf("O", "O", cache_file="rdf_OO.json")     # loads
+```
+
+The call's parameters and the number of frames are stored next to the result and
+checked on load, so a cache written for a different call, or for another
+trajectory, raises `ValueError` instead of handing back the wrong numbers. Use one
+file per distinct call, and delete a file to recompute it.
+
+The H-bond analyses store their chosen definition — `mode`, and every cutoff it
+implies — in that key as well, so a cache written under one definition cannot be
+read back under another ([08](tutorials/08_hbond.md)). Caches written before `mode`
+existed will not load; delete them.
+
+| Cached call | `cache_file` |
+|---|---|
+| `traj.build` | HDF5 frames |
+| `traj.rdf`, `traj.window_counts` | g(r), n(r), error bars; window counts |
+| `traj.msd` | MSD curve (+ block errors) |
+| `traj.hbonds_at`, `traj.hbond_partner` | per-frame H-bond counts; matched partner series |
+| `traj.nearest_distances`, `traj.nearest_neighbor_angles` | ranked neighbour distances / angles |
+| `traj.bond_events`, `traj.frames_at_distance` | event and hit lists |
+| `traj.van_hove`, `adf`, `tetrahedral_order` | p(r, τ) = 4πr² G_s(r, τ), angular distribution, q series |
+| `hbond_count`, `hbond_acf` | H-bond count series, C(τ) |
+| `ligand_exchange`, `coordination_dynamics` | transition lists |
+| `host_exchange`, `defect_identity`, `defect_track` | committed transfers; defect identity and track |
+| `defect_hbonds`, `transfer_coordinate` | per-frame defect H-bond counts; delta series |
+| `stitch_identity_tracks` | stitched identity tracks + stitch log |
+| `spatial_density_map`, `spatial_density_3d` | SDF histograms (HDF5) |
+
+`chempiler.load_rdf` reads an RDF cache back without a trajectory, and
+`chempiler.load_result` does the same for any other JSON result cache.
+
 ## Tutorials
 
 ### Conventional analyses
@@ -40,13 +86,14 @@ frames, boundary = traj.reaction_window("HO", segment=0, buffer=10)
 | # | Topic |
 |---|---|
 | [07](tutorials/07_kinetics.md) | Reaction kinetics — event rates and lifetime distributions |
-| [08](tutorials/08_hbond.md) | Hydrogen bond count and autocorrelation |
+| [08](tutorials/08_hbond.md) | Hydrogen bonds — nine cited definitions, count and autocorrelation |
 | [09](tutorials/09_adf.md) | Angular distribution function |
 | [10](tutorials/10_tetrahedral.md) | Tetrahedral order parameter |
 | [11](tutorials/11_vanhove.md) | Van Hove self-correlation function |
-| [12](tutorials/12_proton_hops.md) | Proton hop network |
+| [12](tutorials/12_proton_hops.md) | Proton hops — every transfer, without a defect identity |
 | [13](tutorials/13_reactive_analysis.md) | Bond events, reaction windows, and peak environments |
 | [14](tutorials/14_plotting.md) | Plotting — `plot_rdf` with structure insets |
+| [15](tutorials/15_defect_transport.md) | Defect transport — OH⁻/H₃O⁺ identity, Grotthuss vs vehicular, diffusion |
 
 ## Package layout
 
@@ -57,19 +104,22 @@ src/chempiler/
   frame.py        Frame data model
   perception.py   Distance-based bond detection; get_bonds
   sphere.py       Sphere-cutoff perception for coordination complexes
-  cache.py        HDF5 serialisation
+  cache.py        HDF5 serialisation of perceived frames
   selectors.py    Atom / molecule index selectors used by rdf()
   rdf.py          Radial distribution function; plot_rdf
   msd.py          Mean squared displacement
   segmentation.py segment_by_molecule_count, lifetime_segments
-  state_engine.py atom_hop, ligand_exchange, coordination_dynamics, hop_species_distances
+  state_engine.py ligand_exchange, coordination_dynamics
+  defect.py       defect_identity/_track/_hops/_hbonds/_rdf/_msd/_van_hove/_diffusion,
+                  host_exchange, hop_species_distances, commit_identity,
+                  scan_persistence, select_persistence, transfer_coordinate
   kinetics.py     reaction_kinetics
-  hbond.py        hbond_count, hbond_acf
+  hbond.py        hbond_count, hbond_acf, hbonds_at, HBondCounts,
+                  HBondCriterion/HBOND_CRITERIA — the H-bond definitions
   adf.py          adf
   tetrahedral.py  tetrahedral_order
-  vanhove.py      van_hove
+  vanhove.py      van_hove, van_hove_heatmap (core shared with defect_van_hove)
   core/
-    tracker.py    Generic state-transition engine
-    state_field.py  nearest_host
     statistics.py   Block averaging
+    diskcache.py    Shared cache_file plumbing for analysis results
 ```

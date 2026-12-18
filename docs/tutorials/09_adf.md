@@ -87,6 +87,17 @@ larger clusters or with a coordination-mode trajectory.
 
 ---
 
+## Caching the result
+
+```python
+angles, density = adf(traj.frames, "O", "H", formula="H2O", cache_file="adf_H2O.json")
+```
+
+Binning and selectors are stored in the file, so a cache from a different call raises
+instead of being reused. Use one file per formula.
+
+---
+
 ## Next steps
 
 - [08 — H-bond dynamics](08_hbond.md): H-bond count and lifetime alongside geometry

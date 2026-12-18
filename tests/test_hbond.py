@@ -11,7 +11,12 @@ from pathlib import Path
 from ase import Atoms
 
 from chempiler.frame import Frame
-from chempiler.hbond import hbond_count, hbond_acf, hbonds_at
+import re
+
+from chempiler.hbond import (hbond_count, hbond_acf, hbonds_at,
+                             HBondCounts, HBOND_CRITERIA,
+                             DEFAULT_HBOND_MODE, hbond_criterion,
+                             _frame_bonds)
 
 TESTS_DIR = Path(__file__).parent
 LARGE_CELL = (50.0, 50.0, 50.0)
@@ -348,3 +353,207 @@ class TestHbondsAtCache:
             t.hbonds_at({"H2O": "O"}, r_HA=2.0, cache_file=cache)
         with pytest.raises(ValueError, match="different"):
             self._traj(n=2).hbonds_at({"H2O": "O"}, cache_file=cache)
+
+
+class TestHbondSeriesCache:
+    """hbond_count / hbond_acf caching (hbonds_at is covered above)."""
+
+    def _frames(self, n=4):
+        return ([two_hbond_frame(), zero_hbond_frame()] * (n // 2))[:n]
+
+    def test_count_round_trip(self, tmp_path):
+        frames = self._frames()
+        cache = tmp_path / "hbc.json"
+        counts = hbond_count(frames, cache_file=cache)
+        assert cache.exists()
+        loaded = hbond_count(frames, cache_file=cache)
+        np.testing.assert_array_equal(counts, loaded)
+        assert loaded.dtype.kind == "i"          # counts stay integers
+
+    def test_count_different_cutoff_raises(self, tmp_path):
+        frames = self._frames()
+        cache = tmp_path / "hbc.json"
+        hbond_count(frames, cache_file=cache)
+        with pytest.raises(ValueError, match="different hbond_count"):
+            hbond_count(frames, r_HA=3.0, cache_file=cache)
+
+    def test_count_cache_from_another_trajectory_raises(self, tmp_path):
+        cache = tmp_path / "hbc.json"
+        hbond_count(self._frames(4), cache_file=cache)
+        with pytest.raises(ValueError, match="different hbond_count"):
+            hbond_count(self._frames(2), cache_file=cache)
+
+    def test_acf_round_trip(self, tmp_path):
+        frames = self._frames(6)
+        cache = tmp_path / "hba.json"
+        lags, C = hbond_acf(frames, max_lag=3, cache_file=cache)
+        lags2, C2 = hbond_acf(frames, max_lag=3, cache_file=cache)
+        np.testing.assert_array_equal(lags, lags2)
+        np.testing.assert_allclose(C, C2)
+        assert lags2.dtype.kind == "i"
+
+    def test_acf_different_max_lag_raises(self, tmp_path):
+        frames = self._frames(6)
+        cache = tmp_path / "hba.json"
+        hbond_acf(frames, max_lag=3, cache_file=cache)
+        with pytest.raises(ValueError, match="different hbond_acf"):
+            hbond_acf(frames, max_lag=4, cache_file=cache)
+
+
+# ============================================================
+# H-bond criteria (mode=)
+# ============================================================
+
+class TestHBondCriteria:
+    """The named definitions, their metadata, and how modes are resolved."""
+
+    def test_every_criterion_is_cited(self):
+        """A published mode must name its paper; only 'dha' may not."""
+        for name, crit in HBOND_CRITERIA.items():
+            assert crit.name == name
+            assert crit.kind in ("geometric", "topological")
+            assert crit.summary
+            assert crit.reference
+            if name != "dha":
+                # journal name, volume/page and a four-digit year
+                assert re.search(r"\(\d{4}\)$", crit.reference), crit.reference
+            assert name in crit.describe()
+            assert crit.reference in crit.describe()
+
+    def test_topological_criteria_have_no_distance_cutoff(self):
+        for crit in HBOND_CRITERIA.values():
+            if crit.kind == "topological":
+                assert crit.r_HA is None and crit.r_DA is None
+                assert crit.cone is None
+                assert crit.topology is not None
+
+    def test_geometric_criteria_have_at_least_one_cutoff(self):
+        for crit in HBOND_CRITERIA.values():
+            if crit.kind == "geometric":
+                assert crit.parameters
+                assert crit.topology is None
+
+    def test_default_mode(self):
+        assert hbond_criterion().name == DEFAULT_HBOND_MODE
+        assert hbond_criterion(None).name == DEFAULT_HBOND_MODE
+
+    def test_name_normalisation(self):
+        for alias in ("luzar-chandler", "luzar_chandler", "LUZAR-CHANDLER",
+                      "  Luzar-Chandler  "):
+            assert hbond_criterion(alias).name == "luzar-chandler"
+
+    def test_unknown_mode_raises(self):
+        with pytest.raises(ValueError, match="unknown H-bond mode"):
+            hbond_criterion("not-a-definition")
+
+    def test_criterion_object_passes_through(self):
+        crit = HBOND_CRITERIA["skinner"]
+        assert hbond_criterion(crit) is crit
+
+    def test_override_is_renamed(self):
+        """An overridden cutoff must not masquerade as the published one."""
+        crit = hbond_criterion("dha", r_HA=2.2)
+        assert crit.name == "dha*"
+        assert crit.r_HA == 2.2
+        assert crit.angle_min == 150.0
+        # No change means no rename.
+        assert hbond_criterion("dha", r_HA=2.5).name == "dha"
+
+    def test_mask_applies_every_bound(self):
+        crit = HBOND_CRITERIA["skinner"]
+        # inside every bound
+        assert crit.mask(np.array([1.8]), np.array([2.8]),
+                         np.array([170.0]), np.array([5.0]))[0]
+        # H...A too long
+        assert not crit.mask(np.array([2.5]), np.array([2.8]),
+                             np.array([170.0]), np.array([5.0]))[0]
+        # D...A too long
+        assert not crit.mask(np.array([1.8]), np.array([3.4]),
+                             np.array([170.0]), np.array([5.0]))[0]
+        # too bent
+        assert not crit.mask(np.array([1.8]), np.array([2.8]),
+                             np.array([120.0]), np.array([5.0]))[0]
+
+    def test_cone_criterion_couples_distance_and_angle(self):
+        """Wernet: a bend shortens the allowed D...A distance."""
+        crit = HBOND_CRITERIA["wernet"]
+        # straight: 3.2 < 3.3 passes
+        assert crit.mask(np.array([2.2]), np.array([3.2]),
+                         np.array([175.0]), np.array([0.0]))[0]
+        # same distance, bent by 30 deg: 3.3 - 0.00044*900 = 2.90 < 3.2 fails
+        assert not crit.mask(np.array([2.2]), np.array([3.2]),
+                             np.array([145.0]), np.array([30.0]))[0]
+        # shorter bond tolerates the same bend
+        assert crit.mask(np.array([1.8]), np.array([2.8]),
+                         np.array([145.0]), np.array([30.0]))[0]
+
+    def test_all_modes_run_and_are_ordered_by_strictness(self):
+        """On a frame with two clean H-bonds, strict modes find no more."""
+        frames = [two_hbond_frame()] * 2
+        counts = {name: hbond_count(frames, mode=name)[0]
+                  for name in HBOND_CRITERIA}
+        for name, n in counts.items():
+            assert 0 <= n <= 2, (name, n)
+        # The loose modes find both; this geometry is linear and short.
+        assert counts["dha"] == 2
+        assert counts["luzar-chandler"] == 2
+
+    def test_topological_modes_bond_each_h_at_most_once(self):
+        """No cutoff, but every H still has at most one acceptor."""
+        frame = two_hbond_frame()
+        n_h = int(np.sum(np.asarray(frame.symbols) == "H"))
+        for name, crit in HBOND_CRITERIA.items():
+            if crit.kind != "topological":
+                continue
+            bonds = _frame_bonds(frame, crit)
+            hs = [h for _, h, _ in bonds]
+            assert len(hs) == len(set(hs)), name
+            assert len(bonds) <= n_h, name
+
+    def test_topological_modes_need_no_cutoff_to_find_a_bond(self):
+        """A bond too long for every geometric mode is still found."""
+        frame = two_hbond_frame(r_HA_target=2.9)
+        assert hbond_count([frame], mode="buch")[0] == 0
+        assert hbond_count([frame], mode="dha")[0] == 0
+        assert hbond_count([frame], mode="henchman")[0] == 2
+
+    def test_counts_carry_their_criterion(self):
+        hb = hbonds_at([two_hbond_frame()], {"H2O": "O"}, mode="skinner")
+        assert hb.criterion.name == "skinner"
+        assert "Skinner" in hb.criterion.reference
+
+    def test_criterion_round_trips_through_save(self, tmp_path):
+        hb = hbonds_at([two_hbond_frame()], {"H2O": "O"},
+                       mode="luzar-chandler")
+        path = tmp_path / "hb.json"
+        hb.save(path, param_key="k")
+        back, key = HBondCounts.load(path)
+        assert key == "k"
+        assert back.criterion == hb.criterion
+        assert np.array_equal(back.accepted, hb.accepted)
+
+    def test_overridden_criterion_round_trips(self, tmp_path):
+        hb = hbonds_at([two_hbond_frame()], {"H2O": "O"}, r_HA=2.2)
+        path = tmp_path / "hb.json"
+        hb.save(path)
+        back, _ = HBondCounts.load(path)
+        assert back.criterion.name == "dha*"
+        assert back.criterion.r_HA == 2.2
+
+    def test_cache_key_separates_modes(self, tmp_path):
+        """A cache written under one definition must not be read as another."""
+        frames = [two_hbond_frame()] * 3
+        path = tmp_path / "count.json"
+        hbond_count(frames, mode="buch", cache_file=path)
+        with pytest.raises(ValueError):
+            hbond_count(frames, mode="luzar-chandler", cache_file=path)
+
+    def test_hbonds_at_and_hbond_count_agree_under_one_mode(self):
+        """The same mode must mean the same bonds in both entry points."""
+        frames = [two_hbond_frame()] * 2
+        for name in HBOND_CRITERIA:
+            total = hbond_count(frames, mode=name)[0]
+            hb = hbonds_at(frames, {"H2O": "O"}, mode=name)
+            # The centre is the only donor here, so its donated bonds are
+            # every bond in the frame.
+            assert hb.donated[0] == total, name

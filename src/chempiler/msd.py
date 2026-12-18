@@ -304,8 +304,9 @@ def msd(frames, formula, max_lag=None, correlation_time=None, buffer=5,
                 f"({100 * frac:.0f}%) are shorter than {threshold} frames "
                 f"(correlation_time={correlation_time} × buffer={buffer}). "
                 f"These may be spurious intermediates and will contribute "
-                f"unreliable MSD data. Consider increasing 'persistence' in "
-                f"atom_hop() or using a stricter bond cutoff.",
+                f"unreliable MSD data. A defect that keeps losing its formula is "
+                f"better followed with defect_track(), which does not depend "
+                f"on perception at all; otherwise use a stricter bond cutoff.",
                 UserWarning,
                 stacklevel=2,
             )

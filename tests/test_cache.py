@@ -5,7 +5,8 @@ import pytest
 from ase import Atoms
 
 from chempiler.frame import Frame
-from chempiler.cache import make_cache_key, save_cache, load_cache
+from chempiler.cache import (make_cache_key, save_cache, load_cache,
+                            source_n_frames)
 
 
 # ============================================================
@@ -189,3 +190,82 @@ class TestLoadCacheErrors:
     def test_nonexistent_file_raises(self, tmp_path):
         with pytest.raises(OSError):
             load_cache(str(tmp_path / "does_not_exist.h5"))
+
+
+# ============================================================
+# source_n_frames / growing trajectories
+# ============================================================
+
+def write_traj(path, n_frames):
+    """An ASE .traj of *n_frames* identical water molecules."""
+    from ase.io.trajectory import Trajectory
+
+    atoms = h2o_frame().atoms
+    with Trajectory(str(path), "w") as t:
+        for _ in range(n_frames):
+            t.write(atoms)
+    return str(path)
+
+
+class TestSourceNFrames:
+
+    def test_counts_traj_frames(self, tmp_path):
+        path = write_traj(tmp_path / "run.traj", 7)
+        assert source_n_frames(path) == 7
+
+    def test_other_formats_return_none(self, tmp_path):
+        assert source_n_frames(str(tmp_path / "run.xyz")) is None
+
+    def test_missing_file_returns_none(self, tmp_path):
+        assert source_n_frames(str(tmp_path / "gone.traj")) is None
+
+
+class TestCacheFromGrowingTrajectory:
+    """A cache written mid-run must not be served once the run has grown.
+
+    The cache key covers the build parameters and the trajectory's path, not
+    its length, so without a frame-count check every analysis downstream would
+    describe the part of the run that existed when the cache was written.
+    """
+
+    def test_grown_trajectory_rebuilds(self, tmp_path, capsys):
+        from chempiler import ChempilerTrajectory
+
+        path = write_traj(tmp_path / "run.traj", 3)
+        cache = str(tmp_path / "topology.h5")
+
+        traj = ChempilerTrajectory(path, mode="molecular")
+        traj.build(cache_file=cache)
+        assert len(traj.frames) == 3
+
+        write_traj(tmp_path / "run.traj", 8)       # run continued
+        grown = ChempilerTrajectory(path, mode="molecular")
+        grown.build(cache_file=cache)
+        assert len(grown.frames) == 8
+        assert "stale" in capsys.readouterr().out
+
+    def test_unchanged_trajectory_still_hits(self, tmp_path, capsys):
+        from chempiler import ChempilerTrajectory
+
+        path = write_traj(tmp_path / "run.traj", 4)
+        cache = str(tmp_path / "topology.h5")
+
+        ChempilerTrajectory(path, mode="molecular").build(cache_file=cache)
+        again = ChempilerTrajectory(path, mode="molecular")
+        again.build(cache_file=cache)
+        out = capsys.readouterr().out
+        assert "found cache" in out and "stale" not in out
+
+    def test_max_frames_cache_not_called_stale(self, tmp_path, capsys):
+        """A deliberately truncated cache is complete for that call."""
+        from chempiler import ChempilerTrajectory
+
+        path = write_traj(tmp_path / "run.traj", 10)
+        cache = str(tmp_path / "topology.h5")
+
+        ChempilerTrajectory(path, mode="molecular").build(
+            max_frames=5, cache_file=cache)
+        again = ChempilerTrajectory(path, mode="molecular")
+        again.build(max_frames=5, cache_file=cache)
+        out = capsys.readouterr().out
+        assert "found cache" in out and "stale" not in out

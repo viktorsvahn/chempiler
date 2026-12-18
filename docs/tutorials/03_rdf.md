@@ -122,6 +122,20 @@ r, g = rdf(traj.frames[start:end], center="O", target="H")
 
 ---
 
+## Caching g(r)
+
+```python
+r, g = traj.rdf("O", "O", integrate=True, cache_file="rdf_OO.json")
+```
+
+Plain JSON, so the curve can be read back without a trajectory — either with
+`chempiler.load_rdf("rdf_OO.json")` or in any other tool. The exact call (selectors,
+`dr`, `rmax`, `integrate`, error settings, frame selection) is stored alongside the
+arrays, so a cache computed for a different call raises instead of being reused; use one
+file per pair. `traj.window_counts(..., cache_file=...)` works the same way.
+
+---
+
 ## Next steps
 
 - [04 — MSD](04_msd.md): diffusion from molecule tracking

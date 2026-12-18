@@ -227,3 +227,51 @@ class TestADFIntegration:
         da = (hi - lo) / bins
         integral = (density * da).sum()
         assert abs(integral - 1.0) < 0.05
+
+
+# ============================================================
+# result caching — adf(cache_file=...)
+# ============================================================
+
+class TestADFCache:
+
+    def test_round_trip(self, tmp_path):
+        frames = [right_angle_h2o()] * 5
+        cache = tmp_path / "adf.json"
+        angles, density = adf(frames, "O", "H", formula="H2O", cache_file=cache)
+        assert cache.exists()
+        angles2, density2 = adf(frames, "O", "H", formula="H2O", cache_file=cache)
+        np.testing.assert_allclose(angles, angles2)
+        np.testing.assert_allclose(density, density2)
+
+    def test_different_binning_raises(self, tmp_path):
+        frames = [right_angle_h2o()] * 5
+        cache = tmp_path / "adf.json"
+        adf(frames, "O", "H", formula="H2O", cache_file=cache)
+        with pytest.raises(ValueError, match="different adf"):
+            adf(frames, "O", "H", formula="H2O", bins=45, cache_file=cache)
+        with pytest.raises(ValueError, match="different adf"):
+            adf(frames, "O", "H", formula="H2O", angle_range=(60, 160),
+                cache_file=cache)
+
+    def test_different_formula_raises(self, tmp_path):
+        frames = [right_angle_h2o()] * 5
+        cache = tmp_path / "adf.json"
+        adf(frames, "O", "H", formula="H2O", cache_file=cache)
+        with pytest.raises(ValueError, match="different adf"):
+            adf(frames, "O", "H", formula=None, cache_file=cache)
+
+    def test_cache_from_another_trajectory_raises(self, tmp_path):
+        cache = tmp_path / "adf.json"
+        adf([right_angle_h2o()] * 5, "O", "H", cache_file=cache)
+        with pytest.raises(ValueError, match="different adf"):
+            adf([right_angle_h2o()] * 4, "O", "H", cache_file=cache)
+
+    def test_empty_distribution_round_trips(self, tmp_path):
+        """No qualifying angle gives empty arrays; they must reload as such."""
+        cache = tmp_path / "adf.json"
+        frames = [single_h_frame()] * 3
+        angles, density = adf(frames, "O", "H", cache_file=cache)
+        assert len(angles) == 0
+        angles2, density2 = adf(frames, "O", "H", cache_file=cache)
+        assert len(angles2) == 0 and len(density2) == 0

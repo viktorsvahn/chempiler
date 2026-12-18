@@ -92,7 +92,8 @@ def lifetime_segments(frames, formula):
     return segments
 
 
-def stitch_identity_tracks(frames, formula, max_gap=50, max_jump=4.0):
+def stitch_identity_tracks(frames, formula, max_gap=50, max_jump=4.0,
+                           cache_file=None):
     """Chain lifetime segments of *formula* into continuous identity tracks.
 
     When a molecule transfers its identity to a neighbour via a proton hop
@@ -119,6 +120,13 @@ def stitch_identity_tracks(frames, formula, max_gap=50, max_jump=4.0):
         the first COM of the next.  Default 4.0 Å is safely above the O–O
         covalent distance (~2.8 Å) while excluding molecules on the far side
         of the first coordination shell.
+    cache_file : str or Path, optional
+        Path to a JSON file.  If it exists, the tracks are loaded from it
+        instead of recomputed; otherwise they are computed and saved there.
+        Every call parameter, and the number of frames, is stored and checked
+        on load, so a cache from a different call or trajectory raises rather
+        than being reused.  Worth setting: the per-segment molecule tracking
+        this does is the same work an MSD pays for.
 
     Returns
     -------
@@ -137,6 +145,22 @@ def stitch_identity_tracks(frames, formula, max_gap=50, max_jump=4.0):
     bipartite matching (Hungarian algorithm) to find the globally optimal
     assignment.
     """
+    if cache_file is not None:
+        from .core.diskcache import cached_json, param_key
+
+        def _restore(payload):
+            tracks, log = payload
+            return [np.asarray(t, dtype=float) for t in tracks], log
+
+        key = param_key(formula=formula, max_gap=int(max_gap),
+                        max_jump=float(max_jump), n_frames=len(frames))
+        return cached_json(
+            cache_file, key, 'stitch_identity_tracks', 'identity-track',
+            lambda: stitch_identity_tracks(frames, formula, max_gap=max_gap,
+                                           max_jump=max_jump),
+            restore=_restore,
+        )
+
     # Lazy import to avoid circular dependency (msd imports segmentation)
     from .msd import _track_segment
 

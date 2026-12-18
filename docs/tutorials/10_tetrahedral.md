@@ -105,6 +105,18 @@ print(f"Per-atom q: mean = {q_all.mean():.3f}, std = {q_all.std():.3f}, "
 
 ---
 
+## Caching the series
+
+```python
+q = tetrahedral_order(traj.frames, cache_file="q_O.json")
+```
+
+The all-pairs neighbour sort runs once per frame, so this is worth caching for long
+trajectories. The number of frames is part of the key — give `traj.frames[::5]` its own
+file.
+
+---
+
 ## Next steps
 
 - [09 — ADF](09_adf.md): intramolecular angle distribution

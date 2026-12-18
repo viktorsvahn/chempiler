@@ -3,7 +3,8 @@ import numpy as np
 from ase.geometry import find_mic
 
 
-def tetrahedral_order(frames, element="O", n_neighbors=4, rcut=3.7):
+def tetrahedral_order(frames, element="O", n_neighbors=4, rcut=3.7,
+                      cache_file=None):
     """Per-frame mean tetrahedral order parameter.
 
     q = 1 − (3/8) Σ_{j<k} (cos θ_jik + 1/3)²
@@ -24,12 +25,37 @@ def tetrahedral_order(frames, element="O", n_neighbors=4, rcut=3.7):
     rcut : float
         Distance cutoff in Å. Atoms with fewer than *n_neighbors* neighbours
         within this distance are excluded from the per-frame mean.
+    cache_file : str or Path, optional
+        Path to a JSON file. If it exists, the series is loaded from it
+        instead of recomputed; otherwise it is computed and saved there.
+        Every call parameter, and the number of frames, is stored and checked
+        on load -- a cache from a different call or trajectory raises rather
+        than being reused. Worth setting: this is an all-pairs neighbour sort
+        per frame. The key identifies the frames only by how many there are,
+        so give each selection (``frames``, ``frames[::5]``, ...) its own
+        *cache_file*.
 
     Returns
     -------
     numpy.ndarray of shape (n_frames,)
         Mean q per frame. Frames with no qualifying atoms return ``nan``.
+
+    Raises
+    ------
+    ValueError
+        If *cache_file* exists but was computed with different parameters.
     """
+    if cache_file is not None:
+        from .core.diskcache import cached_arrays, param_key
+
+        key = param_key(element=element, n_neighbors=int(n_neighbors),
+                        rcut=float(rcut), n_frames=len(frames))
+        return cached_arrays(
+            cache_file, key, 'tetrahedral_order', 'tetrahedral-order', ('q',),
+            lambda: tetrahedral_order(frames, element=element,
+                                      n_neighbors=n_neighbors, rcut=rcut),
+        )
+
     _iu, _ju = np.triu_indices(n_neighbors, k=1)
     q_series = []
 

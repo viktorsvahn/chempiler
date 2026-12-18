@@ -779,3 +779,192 @@ class TestFramesAtDistance:
         hits = t.frames_at_distance("O", "H", r_min=0.9, r_max=1.0)
         assert hits
         assert {'frame', 'center_atom', 'target_atom', 'distance'} <= hits[0].keys()
+
+
+# ============================================================
+# result caching of the per-frame methods
+# ============================================================
+
+class TestPerFrameCaches:
+    """Each cached per-frame method: hit == miss, and mismatches raise.
+
+    Synthetic frames throughout -- what is under test is the cache
+    contract, not the geometry (that is covered by the classes above).
+    """
+
+    def _hbonded_frame(self):
+        """H2O at x=5 accepting an H-bond from an HO whose H points at it."""
+        return make_frame(
+            ["O", "H", "H", "O", "H"],
+            [[5., 5., 5.], [5.96, 5., 5.], [5., 5.96, 5.],
+             [8.2, 5., 5.], [7.24, 5., 5.]],
+            [[0, 1, 2], [3, 4]],
+        )
+
+    def _bonded_frame(self):
+        return make_frame(["O", "H"], [[5., 5., 5.], [5.96, 5., 5.]], [[0, 1]])
+
+    def _unbonded_frame(self):
+        return make_frame(["O", "H"], [[5., 5., 5.], [9., 5., 5.]], [[0], [1]])
+
+    # --- nearest_distances ---------------------------------------------
+
+    def test_nearest_distances_round_trip(self, tmp_path):
+        t = make_traj([mixed_frame()] * 4)
+        cache = tmp_path / "nd.json"
+        computed = t.nearest_distances({"HO": "O"}, {"H2O": "O"}, 2, cache_file=cache)
+        assert cache.exists()
+        loaded = t.nearest_distances({"HO": "O"}, {"H2O": "O"}, 2, cache_file=cache)
+        np.testing.assert_allclose(computed, loaded)
+        # The second column is NaN (only one H2O oxygen to measure to).
+        assert np.isnan(loaded[:, 1]).all()
+
+    def test_nearest_distances_different_parameters_raise(self, tmp_path):
+        t = make_traj([mixed_frame()] * 4)
+        cache = tmp_path / "nd.json"
+        t.nearest_distances({"HO": "O"}, {"H2O": "O"}, 2, cache_file=cache)
+        with pytest.raises(ValueError, match="different nearest_distances"):
+            t.nearest_distances({"HO": "O"}, {"H2O": "O"}, 3, cache_file=cache)
+        with pytest.raises(ValueError, match="different nearest_distances"):
+            t.nearest_distances({"HO": "O"}, {"H2O": "O"}, 2, stride=2,
+                                cache_file=cache)
+
+    def test_nearest_distances_frame_selection_is_keyed(self, tmp_path):
+        t = make_traj([mixed_frame()] * 6)
+        cache = tmp_path / "nd.json"
+        t.nearest_distances({"HO": "O"}, {"H2O": "O"}, 1,
+                            frame_indices=[0, 2, 4], cache_file=cache)
+        with pytest.raises(ValueError, match="different nearest_distances"):
+            t.nearest_distances({"HO": "O"}, {"H2O": "O"}, 1,
+                                frame_indices=[1, 3, 5], cache_file=cache)
+
+    def test_nearest_distances_stride_and_equivalent_indices_share_a_cache(self, tmp_path):
+        t = make_traj([mixed_frame()] * 6)
+        cache = tmp_path / "nd.json"
+        strided = t.nearest_distances({"HO": "O"}, {"H2O": "O"}, 1, stride=1,
+                                      cache_file=cache)
+        # stride=1 and "every frame" are the same selection, so this is a hit.
+        explicit = t.nearest_distances({"HO": "O"}, {"H2O": "O"}, 1,
+                                       frame_indices=range(6), cache_file=cache)
+        np.testing.assert_allclose(strided, explicit)
+
+    # --- hbond_partner -------------------------------------------------
+
+    def test_hbond_partner_round_trip(self, tmp_path):
+        t = make_traj([self._hbonded_frame()] * 3)
+        cache = tmp_path / "hp.json"
+        computed = t.hbond_partner({"HO": "H"}, {"HO": "O"}, {"H2O": "O"},
+                                   cache_file=cache)
+        loaded = t.hbond_partner({"HO": "H"}, {"HO": "O"}, {"H2O": "O"},
+                                 cache_file=cache)
+        np.testing.assert_allclose(computed.distance, loaded.distance)
+        np.testing.assert_allclose(computed.angle, loaded.angle)
+        np.testing.assert_array_equal(computed.atom_index, loaded.atom_index)
+        assert loaded.atom_index.dtype.kind == "i"
+        assert not np.isnan(loaded.distance).any()   # the match was found
+
+    def test_hbond_partner_unmatched_frames_stay_unmatched(self, tmp_path):
+        """NaN/-1 must survive the JSON round trip, not become 0."""
+        t = make_traj([mixed_frame()] * 3)     # 7 Å apart: no H-bond
+        cache = tmp_path / "hp.json"
+        t.hbond_partner({"HO": "H"}, {"HO": "O"}, {"H2O": "O"}, cache_file=cache)
+        loaded = t.hbond_partner({"HO": "H"}, {"HO": "O"}, {"H2O": "O"},
+                                 cache_file=cache)
+        assert np.isnan(loaded.distance).all()
+        assert (loaded.atom_index == -1).all()
+
+    def test_hbond_partner_different_cutoff_raises(self, tmp_path):
+        t = make_traj([self._hbonded_frame()] * 3)
+        cache = tmp_path / "hp.json"
+        t.hbond_partner({"HO": "H"}, {"HO": "O"}, {"H2O": "O"}, cache_file=cache)
+        with pytest.raises(ValueError, match="different hbond_partner"):
+            t.hbond_partner({"HO": "H"}, {"HO": "O"}, {"H2O": "O"},
+                            dist_cutoff=3.0, cache_file=cache)
+
+    # --- nearest_neighbor_angles ---------------------------------------
+
+    def test_nearest_neighbor_angles_round_trip(self, tmp_path):
+        t = make_traj([self._hbonded_frame()] * 3)
+        cache = tmp_path / "nna.json"
+        computed = t.nearest_neighbor_angles({"HO": "O"}, {"HO": "H"},
+                                             {"H2O": "O"}, n_max=1,
+                                             cache_file=cache)
+        loaded = t.nearest_neighbor_angles({"HO": "O"}, {"HO": "H"},
+                                           {"H2O": "O"}, n_max=1,
+                                           cache_file=cache)
+        assert list(loaded.columns) == list(computed.columns)
+        assert list(loaded.index) == list(computed.index)
+        assert loaded.index.name == "frame"
+        np.testing.assert_allclose(loaded.to_numpy(), computed.to_numpy())
+        assert loaded["atom_1"].dtype.kind == "i"
+
+    def test_nearest_neighbor_angles_different_n_max_raises(self, tmp_path):
+        t = make_traj([self._hbonded_frame()] * 3)
+        cache = tmp_path / "nna.json"
+        t.nearest_neighbor_angles({"HO": "O"}, {"HO": "H"}, {"H2O": "O"},
+                                  n_max=1, cache_file=cache)
+        with pytest.raises(ValueError, match="different nearest_neighbor_angles"):
+            t.nearest_neighbor_angles({"HO": "O"}, {"HO": "H"}, {"H2O": "O"},
+                                      n_max=2, cache_file=cache)
+
+    # --- bond_events ---------------------------------------------------
+
+    def test_bond_events_round_trip(self, tmp_path):
+        t = make_traj([self._bonded_frame()] * 2 + [self._unbonded_frame()])
+        cache = tmp_path / "be.json"
+        computed = t.bond_events(cache_file=cache)
+        loaded = t.bond_events(cache_file=cache)
+        assert loaded == computed
+        # Bonds are tuples, not lists, on both paths.
+        assert loaded[0]["broken"][0] == computed[0]["broken"][0]
+        assert isinstance(loaded[0]["broken"][0], tuple)
+
+    def test_bond_events_empty_result_round_trips(self, tmp_path):
+        t = make_traj([self._bonded_frame()] * 3)
+        cache = tmp_path / "be.json"
+        assert t.bond_events(cache_file=cache) == []
+        assert t.bond_events(cache_file=cache) == []
+
+    def test_bond_events_different_stride_raises(self, tmp_path):
+        t = make_traj([self._bonded_frame()] * 4)
+        cache = tmp_path / "be.json"
+        t.bond_events(cache_file=cache)
+        with pytest.raises(ValueError, match="different bond_events"):
+            t.bond_events(stride=2, cache_file=cache)
+
+    def test_bond_events_different_bond_scale_raises(self, tmp_path):
+        """The bond scale is perception, not an argument -- key it anyway."""
+        cache = tmp_path / "be.json"
+        frames = [self._bonded_frame()] * 3
+        make_traj(frames).bond_events(cache_file=cache)
+        other = ChempilerTrajectory("dummy.traj", covalent_scale=1.2)
+        other.frames = frames
+        with pytest.raises(ValueError, match="different bond_events"):
+            other.bond_events(cache_file=cache)
+
+    # --- frames_at_distance --------------------------------------------
+
+    def test_frames_at_distance_round_trip(self, tmp_path):
+        t = make_traj([mixed_frame()] * 4)
+        cache = tmp_path / "fad.json"
+        computed = t.frames_at_distance("O", "H", r_min=0.9, r_max=1.0,
+                                        cache_file=cache)
+        loaded = t.frames_at_distance("O", "H", r_min=0.9, r_max=1.0,
+                                      cache_file=cache)
+        assert computed and loaded == computed
+
+    def test_frames_at_distance_different_window_raises(self, tmp_path):
+        t = make_traj([mixed_frame()] * 4)
+        cache = tmp_path / "fad.json"
+        t.frames_at_distance("O", "H", r_min=0.9, r_max=1.0, cache_file=cache)
+        with pytest.raises(ValueError, match="different frames_at_distance"):
+            t.frames_at_distance("O", "H", r_min=0.9, r_max=1.2, cache_file=cache)
+
+    def test_cache_from_another_trajectory_raises(self, tmp_path):
+        """Same arguments, different frame count: must not be reused."""
+        cache = tmp_path / "fad.json"
+        make_traj([mixed_frame()] * 4).frames_at_distance(
+            "O", "H", r_min=0.9, r_max=1.0, cache_file=cache)
+        with pytest.raises(ValueError, match="different frames_at_distance"):
+            make_traj([mixed_frame()] * 5).frames_at_distance(
+                "O", "H", r_min=0.9, r_max=1.0, cache_file=cache)

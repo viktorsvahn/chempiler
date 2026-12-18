@@ -408,3 +408,99 @@ class TestMSDIntegration:
             msd(water_frames, "HO", max_lag=3, correlation_time=10)
         user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
         assert len(user_warnings) == 1
+
+
+# ============================================================
+# result caching — ChempilerTrajectory.msd(cache_file=...)
+# ============================================================
+
+class TestMSDCache:
+    """A cached MSD must reproduce the computed one and refuse stale files."""
+
+    def _traj(self, n=12):
+        from chempiler import ChempilerTrajectory
+        t = ChempilerTrajectory("dummy.traj")
+        t.frames = moving_frames(n)
+        return t
+
+    def test_round_trip(self, tmp_path):
+        t = self._traj()
+        cache = tmp_path / "msd.json"
+        lags, vals, n = t.msd("O", max_lag=5, cache_file=cache)
+        assert cache.exists()
+        lags2, vals2, n2 = t.msd("O", max_lag=5, cache_file=cache)
+        np.testing.assert_allclose(lags, lags2)
+        np.testing.assert_allclose(vals, vals2)
+        np.testing.assert_array_equal(n, n2)
+        assert n2.dtype.kind == "i"          # sample counts stay integers
+
+    def test_cached_curve_matches_the_module_function(self, tmp_path):
+        t = self._traj()
+        cache = tmp_path / "msd.json"
+        t.msd("O", max_lag=5, cache_file=cache)
+        _, cached_vals, _ = t.msd("O", max_lag=5, cache_file=cache)
+        _, direct_vals, _ = msd(t.frames, "O", max_lag=5)
+        np.testing.assert_allclose(cached_vals, direct_vals)
+
+    def test_block_errors_round_trip(self, tmp_path):
+        t = self._traj()
+        cache = tmp_path / "msd_blocks.json"
+        result = t.msd("O", max_lag=4, n_blocks=2, cache_file=cache)
+        assert len(result) == 4               # lags, msd, n, stderr
+        loaded = t.msd("O", max_lag=4, n_blocks=2, cache_file=cache)
+        for a, b in zip(result, loaded):
+            np.testing.assert_allclose(a, b)
+
+    def test_unblocked_cache_is_not_reused_for_block_errors(self, tmp_path):
+        t = self._traj()
+        cache = tmp_path / "msd.json"
+        t.msd("O", max_lag=4, cache_file=cache)
+        with pytest.raises(ValueError, match="different msd"):
+            t.msd("O", max_lag=4, n_blocks=2, cache_file=cache)
+
+    def test_different_parameters_raise(self, tmp_path):
+        t = self._traj()
+        cache = tmp_path / "msd.json"
+        t.msd("O", max_lag=5, cache_file=cache)
+        with pytest.raises(ValueError, match="different msd"):
+            t.msd("O", max_lag=6, cache_file=cache)
+        with pytest.raises(ValueError, match="different msd"):
+            t.msd("O", max_lag=5, dt=0.5, cache_file=cache)
+
+    def test_cache_from_another_trajectory_raises(self, tmp_path):
+        cache = tmp_path / "msd.json"
+        self._traj(n=12).msd("O", max_lag=5, cache_file=cache)
+        with pytest.raises(ValueError, match="different msd"):
+            self._traj(n=10).msd("O", max_lag=5, cache_file=cache)
+
+    def test_nan_values_survive_the_round_trip(self, tmp_path):
+        """Lags with no samples are NaN, which JSON cannot hold directly."""
+        t = self._traj(n=4)
+        cache = tmp_path / "msd.json"
+        _, vals, _ = t.msd("O", max_lag=8, cache_file=cache)
+        assert np.isnan(vals).any()
+        _, loaded, _ = t.msd("O", max_lag=8, cache_file=cache)
+        np.testing.assert_array_equal(np.isnan(vals), np.isnan(loaded))
+
+    def test_hit_does_not_touch_the_frames(self, tmp_path):
+        """A cache hit must not need the frames at all (they may be lazy)."""
+        t = self._traj()
+        cache = tmp_path / "msd.json"
+        expected = t.msd("O", max_lag=5, cache_file=cache)
+
+        n_frames = len(t.frames)
+
+        class Exploding(list):
+            def __getitem__(self, i):
+                raise AssertionError("cache hit loaded the frames")
+
+            def __iter__(self):
+                raise AssertionError("cache hit loaded the frames")
+
+            def __len__(self):
+                return n_frames
+
+        t.frames = Exploding()
+        loaded = t.msd("O", max_lag=5, cache_file=cache)
+        for a, b in zip(expected, loaded):
+            np.testing.assert_allclose(a, b)

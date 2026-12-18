@@ -1,4 +1,8 @@
-"""Van Hove self-correlation function G_s(r, τ) for molecular species."""
+"""Van Hove self-correlation function G_s(r, τ) for molecular species.
+
+The histogram core works on any list of position tracks and is shared with
+:func:`chempiler.defect.defect_van_hove`, the defect-level counterpart.
+"""
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 from .msd import _track_segment
@@ -8,7 +12,8 @@ from .segmentation import lifetime_segments
 def van_hove(frames, formula, lags=(1, 10, 50, 200), rmax=None, dr=0.1,
              return_peaks=False, return_n=False,
              kde=False, kde_bandwidth=None,
-             stitch=False, stitch_max_gap=50, stitch_max_jump=4.0):
+             stitch=False, stitch_max_gap=50, stitch_max_jump=4.0,
+             cache_file=None):
     """Self part of the Van Hove correlation function.
 
     G_s(r, τ) is the probability density of finding a molecule at distance r
@@ -40,16 +45,35 @@ def van_hove(frames, formula, lags=(1, 10, 50, 200), rmax=None, dr=0.1,
         displacements and N is the number of samples.  A fixed value (e.g.
         ``kde_bandwidth=0.15``) applies the same width at all lags, which is
         useful for heatmaps where visual consistency across lags matters.
+    return_peaks : bool
+        If True, also return r_peaks (peak position of p(r) at each lag).
+        For Fickian diffusion r_peak² = 2Dτ, so D = r_peaks² / (2τ).
+    return_n : bool
+        If True, also return n_origins (number of displacement samples per
+        lag). Useful for filtering lags with poor statistics.
     stitch : bool
         If True, chain lifetime segments across proton-transfer hops using
         :func:`~chempiler.segmentation.stitch_identity_tracks` before
-        computing displacements.  This makes the Grotthuss jump distance
-        (~2.8 Å) visible as a shoulder at short lags in the HO van Hove.
-        Default False (standard per-segment tracking).
+        computing displacements.  Default False (per-segment tracking).
+        For a charge defect such as OH⁻ this is a heuristic cross-check
+        only: use :func:`chempiler.defect.defect_van_hove` on a
+        :class:`~chempiler.defect.DefectTrack`, which follows the defect
+        without relying on perception and separates the Grotthuss jumps
+        (structural part) from the vehicular motion.
     stitch_max_gap : int
-        Passed to ``stitch_identity_tracks`` as *max_gap*.  Default 2.
+        Passed to ``stitch_identity_tracks`` as *max_gap*.  Default 50.
     stitch_max_jump : float
         Passed to ``stitch_identity_tracks`` as *max_jump* (Å).  Default 4.0.
+    cache_file : str or Path, optional
+        Path to a JSON file.  If it exists, G_s is loaded from it instead of
+        recomputed; otherwise it is computed and saved there.  Molecule
+        tracking over the whole trajectory is the expensive part, and it is
+        shared with :meth:`~chempiler.ChempilerTrajectory.msd`, so cache
+        both.  Every call parameter, and the number of frames, is stored and
+        checked on load -- a cache from a different call or trajectory
+        raises rather than being reused.  Use one *cache_file* per distinct
+        call, and note that *lags* is part of the key: ask for every lag you
+        want in one call rather than one call per lag.
 
     Returns
     -------
@@ -59,23 +83,42 @@ def van_hove(frames, formula, lags=(1, 10, 50, 200), rmax=None, dr=0.1,
         Radial displacement probability p(r, τ) = 4πr² G_s(r, τ), normalised
         so ∫ p(r) dr = 1.  Goes to zero naturally at r = 0 and peaks at
         r = √(2Dτ) for Fickian diffusion.  Free of the 1/r² artefact that
-        appears when plotting G_s directly.
-    return_peaks : bool
-        If True, also return r_peaks (peak position of p(r) at each lag).
-        For Fickian diffusion r_peak² = 2Dτ, so D = r_peaks² / (2τ).
-    return_n : bool
-        If True, also return n_origins (number of displacement samples per
-        lag). Useful for filtering lags with poor statistics.
-
-    Returns
-    -------
-    r : numpy.ndarray
-        Bin centres in Å.
-    p : numpy.ndarray, shape (len(lags), len(r))
-        Radial displacement probability (see above).
+        appears when plotting G_s directly; G_s = p / (4πr²) if needed.
     r_peaks : numpy.ndarray, shape (len(lags),)  — only if return_peaks=True
     n_origins : numpy.ndarray, shape (len(lags),) — only if return_n=True
+
+    Raises
+    ------
+    ValueError
+        If *formula* is not present in any frame, or if *cache_file* exists
+        but was computed with different parameters.
     """
+    if cache_file is not None:
+        from .core.diskcache import cached_arrays, param_key
+
+        call = dict(lags=lags, rmax=rmax, dr=dr, return_peaks=return_peaks,
+                    return_n=return_n, kde=kde, kde_bandwidth=kde_bandwidth,
+                    stitch=stitch, stitch_max_gap=stitch_max_gap,
+                    stitch_max_jump=stitch_max_jump)
+        keys = (('r', 'p')
+                + (('r_peaks',) if return_peaks else ())
+                + (('n_origins',) if return_n else ()))
+        key = param_key(formula=formula, n_frames=len(frames),
+                        lags=[int(lag) for lag in lags],
+                        rmax=None if rmax is None else float(rmax),
+                        dr=float(dr), return_peaks=bool(return_peaks),
+                        return_n=bool(return_n), kde=bool(kde),
+                        kde_bandwidth=(None if kde_bandwidth is None
+                                       else float(kde_bandwidth)),
+                        stitch=bool(stitch),
+                        stitch_max_gap=int(stitch_max_gap),
+                        stitch_max_jump=float(stitch_max_jump))
+        return cached_arrays(
+            cache_file, key, 'van_hove', 'Van Hove', keys,
+            lambda: van_hove(frames, formula, **call),
+            dtypes={'n_origins': int},
+        )
+
     if stitch:
         from .segmentation import stitch_identity_tracks
         all_tracks, _ = stitch_identity_tracks(
@@ -93,18 +136,51 @@ def van_hove(frames, formula, lags=(1, 10, 50, 200), rmax=None, dr=0.1,
         for s, e in segs:
             all_tracks.extend(_track_segment(frames, formula, s, e))
 
-    lags = list(lags)
-    max_lag = max(lags)
+    r, p, n_origins = _radial_histograms(all_tracks, lags, rmax=rmax, dr=dr,
+                                         kde=kde, kde_bandwidth=kde_bandwidth)
+    out = (r, p)
+    if return_peaks:
+        out += (_peak_positions(r, p, n_origins),)
+    if return_n:
+        out += (n_origins,)
+    return out
 
-    # Collect all displacements at max lag to set rmax automatically
+
+# ---------------------------------------------------------------------------
+# Shared core: any list of (T, 3) unwrapped position tracks
+# ---------------------------------------------------------------------------
+
+def _displacements(tracks, lag):
+    """All-origin displacement magnitudes |x(t+lag) - x(t)| over *tracks*."""
+    parts = [np.linalg.norm(t[lag:] - t[: len(t) - lag], axis=1)
+             for t in tracks if len(t) > lag]
+    return np.concatenate(parts) if parts else np.empty(0)
+
+
+def _auto_rmax(track_sets, max_lag):
+    """99th percentile of the displacements at *max_lag*, times 1.1.
+
+    *track_sets* is a list of track lists; the largest value over all of
+    them is used so that every set shares one r grid.
+    """
+    best = 0.0
+    for tracks in track_sets:
+        d = _displacements(tracks, max_lag)
+        if d.size:
+            best = max(best, float(np.percentile(d, 99)) * 1.1)
+    return best if best > 0 else 10.0
+
+
+def _radial_histograms(tracks, lags, rmax=None, dr=0.1, kde=False,
+                       kde_bandwidth=None):
+    """p(r, τ) = 4πr² G_s(r, τ) from position tracks, normalised so ∫p dr = 1.
+
+    Returns ``(r, p, n_origins)`` with ``p`` of shape ``(len(lags), len(r))``.
+    A lag with no samples gives a zero row and ``n_origins == 0``.
+    """
+    lags = [int(lag) for lag in lags]
     if rmax is None:
-        all_d = []
-        for track in all_tracks:
-            if len(track) <= max_lag:
-                continue
-            d = np.linalg.norm(track[max_lag:] - track[: len(track) - max_lag], axis=1)
-            all_d.extend(d.tolist())
-        rmax = float(np.percentile(all_d, 99)) * 1.1 if all_d else 10.0
+        rmax = _auto_rmax([tracks], max(lags))
 
     edges     = np.arange(0.0, rmax + dr, dr)
     r         = 0.5 * (edges[:-1] + edges[1:])
@@ -112,53 +188,47 @@ def van_hove(frames, formula, lags=(1, 10, 50, 200), rmax=None, dr=0.1,
     n_origins = np.zeros(len(lags), dtype=int)
 
     for li, lag in enumerate(lags):
-        disps = []
-        for track in all_tracks:
-            if len(track) <= lag:
-                continue
-            d = np.linalg.norm(track[lag:] - track[: len(track) - lag], axis=1)
-            disps.extend(d.tolist())
+        disps = _displacements(tracks, lag)
+        if not disps.size:
+            continue
+        counts, _ = np.histogram(disps, bins=edges)
+        n_binned  = int(counts.sum())
+        n_origins[li] = n_binned
+        if n_binned == 0:
+            continue
+        # p(r) = counts / (n × dr): radial probability, no 1/r² factor
+        p_raw = counts / (n_binned * dr)
+        if kde:
+            if kde_bandwidth is None:
+                # Scott's rule: h = 1.06 σ N^{-1/5}
+                h = 1.06 * disps.std() * len(disps) ** (-0.2)
+            else:
+                h = float(kde_bandwidth)
+            smoothed = gaussian_filter1d(p_raw, sigma=max(h / dr, 0.5))
+            total    = smoothed.sum() * dr
+            p[li]    = smoothed / total if total > 0 else smoothed
+        else:
+            p[li] = p_raw
+    return r, p, n_origins
 
-        if disps:
-            disps_arr = np.asarray(disps)
-            counts, _ = np.histogram(disps_arr, bins=edges)
-            n_binned  = counts.sum()
-            n_origins[li] = n_binned
-            if n_binned > 0:
-                # p(r) = counts / (n × dr): radial probability, no 1/r² factor
-                p_raw = counts / (n_binned * dr)
-                if kde:
-                    if kde_bandwidth is None:
-                        # Scott's rule: h = 1.06 σ N^{-1/5}
-                        h = 1.06 * disps_arr.std() * len(disps_arr) ** (-0.2)
-                    else:
-                        h = float(kde_bandwidth)
-                    sigma_bins = max(h / dr, 0.5)
-                    smoothed   = gaussian_filter1d(p_raw, sigma=sigma_bins)
-                    total      = smoothed.sum() * dr
-                    p[li]      = smoothed / total if total > 0 else smoothed
-                else:
-                    p[li] = p_raw
 
-    out = (r, p)
-    if return_peaks:
-        def _peak(curve):
-            s = gaussian_filter1d(curve, sigma=2)
-            k = int(np.argmax(s))
-            if 0 < k < len(s) - 1:
-                # parabolic interpolation for sub-bin precision
-                y0, y1, y2 = s[k - 1], s[k], s[k + 1]
-                denom = y0 - 2 * y1 + y2
-                delta = 0.5 * (y0 - y2) / denom if denom != 0 else 0.0
-                return r[k] + delta * dr
-            return r[k]
+def _peak_positions(r, p, n_origins):
+    """Sub-bin peak position of each row of *p* (NaN where n_origins == 0)."""
+    dr = float(r[1] - r[0]) if len(r) > 1 else 1.0
 
-        r_peaks = np.array([_peak(p[i]) if n_origins[i] > 0 else np.nan
-                            for i in range(len(lags))])
-        out += (r_peaks,)
-    if return_n:
-        out += (n_origins,)
-    return out
+    def _peak(curve):
+        s = gaussian_filter1d(curve, sigma=2)
+        k = int(np.argmax(s))
+        if 0 < k < len(s) - 1:
+            # parabolic interpolation for sub-bin precision
+            y0, y1, y2 = s[k - 1], s[k], s[k + 1]
+            denom = y0 - 2 * y1 + y2
+            delta = 0.5 * (y0 - y2) / denom if denom != 0 else 0.0
+            return r[k] + delta * dr
+        return r[k]
+
+    return np.array([_peak(p[i]) if n_origins[i] > 0 else np.nan
+                     for i in range(len(p))])
 
 
 def van_hove_heatmap(r, p, lags, ax=None, cmap="viridis", normalize_rows=True,

@@ -364,10 +364,38 @@ def view3d(atoms, elev=0.0, azim=0.0, roll=0.0, mark_atoms=None, mark_bonds=None
     return view
 
 
+def _fitted_dashes(p, q, r_p, r_q, dash, gap):
+    """Equal dashes from the rim of the circle at *p* to that at *q*.
+
+    The visible stretch, between the two projected sphere edges, is filled
+    with ``n`` dashes and ``n - 1`` gaps, ``n`` chosen so the pair needs
+    the least stretching but never below two, so even a short contact
+    reads as dashed rather than solid. Both are scaled by the same factor, so their
+    ratio is kept and each end of the stretch is a full dash.
+
+    Returns a list of ``(2, 2)`` arrays, one per dash; empty when the two
+    circles overlap and nothing of the line would show.
+    """
+    import numpy as np
+
+    p, q = np.asarray(p, float), np.asarray(q, float)
+    d = np.linalg.norm(q - p)
+    length = d - r_p - r_q
+    if d == 0 or length <= 0:
+        return []
+    u = (q - p) / d
+    start = p + u * r_p
+    n = max(2, int(round((length + gap) / (dash + gap))))
+    k = length / (n * dash + (n - 1) * gap)
+    on, off = dash * k, gap * k
+    return [np.array([start + u * m * (on + off),
+                      start + u * (m * (on + off) + on)]) for m in range(n)]
+
+
 def plot_structure(atoms, elev=0.0, azim=0.0, roll=0.0, mark_atoms=None, mark_bonds=None,
                    bonds=False, bond_scale=1.0, bond_color='#555555', bond_width=1.5,
                    mark_bond_color='#444444', mark_bond_width=1.5,
-                   mark_bond_style=(0, (4, 3)),
+                   mark_bond_style=(0, (4, 3)), mark_bond_dash=None,
                    sphere_scale=1.0, radius='covalent',
                    focus_atoms=None, fade_alpha=0.25,
                    ax=None, figsize=(5, 5)):
@@ -423,7 +451,18 @@ def plot_structure(atoms, elev=0.0, azim=0.0, roll=0.0, mark_atoms=None, mark_bo
         Line width for ``mark_bonds`` lines.
     mark_bond_style : matplotlib linestyle
         Line style for ``mark_bonds`` lines, e.g. ``'-'`` for solid instead
-        of the default dashed ``(0, (4, 3))``.
+        of the default dashed ``(0, (4, 3))``. Ignored when
+        *mark_bond_dash* is given.
+    mark_bond_dash : (float, float), optional
+        ``(dash, gap)`` in Å. Draws each ``mark_bonds`` line from sphere
+        edge to sphere edge as a whole number of equal, round-capped
+        dashes, the pair stretched or shrunk together so a full dash sits
+        at both ends. Lengths are in Å rather than points, so dashes keep
+        their size relative to the atoms when the axis limits are changed
+        afterwards, and match across panels drawn on one scale. The round
+        caps add ``mark_bond_width / 2`` points to each end of every dash
+        and take as much from each gap. ``None`` (default) draws one line
+        between atom centres in *mark_bond_style*.
     sphere_scale : float
         Multiplier applied to the chosen atomic radius (passed to
         :func:`draw_atom_2d`).
@@ -510,8 +549,19 @@ def plot_structure(atoms, elev=0.0, azim=0.0, roll=0.0, mark_atoms=None, mark_bo
                     alpha=1.0 if (i in focus and j in focus) else fade_alpha)
         else:  # mark_bond
             i, j = payload
-            ax.plot(xy[[i, j], 0], xy[[i, j], 1], color=mark_bond_color, lw=mark_bond_width,
-                    ls=mark_bond_style, solid_capstyle='round', zorder=z)
+            if mark_bond_dash is None:
+                ax.plot(xy[[i, j], 0], xy[[i, j], 1], color=mark_bond_color,
+                        lw=mark_bond_width, ls=mark_bond_style,
+                        solid_capstyle='round', zorder=z)
+            else:
+                for seg in _fitted_dashes(
+                        xy[i], xy[j],
+                        elem_radius(syms[i], kind=radius) * sphere_scale,
+                        elem_radius(syms[j], kind=radius) * sphere_scale,
+                        *mark_bond_dash):
+                    ax.plot(seg[:, 0], seg[:, 1], color=mark_bond_color,
+                            lw=mark_bond_width, solid_capstyle='round',
+                            zorder=z)
 
     if mark_atoms is not None:
         items = mark_atoms.items() if isinstance(mark_atoms, dict) else (

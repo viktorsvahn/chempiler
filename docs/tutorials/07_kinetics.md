@@ -38,7 +38,9 @@ The returned dict contains:
 **Interpretation:**
 - A distribution dominated by very short lifetimes (1–2 frames) indicates that most
   "events" are bond-fluctuation noise rather than stable intermediates. Tighten the
-  bond cutoff or increase `persistence` in `atom_hop` to filter these out.
+  bond cutoff, or follow the species with `host_exchange` / `defect_track`
+  ([12](12_proton_hops.md), [15](15_defect_transport.md)), which commit a
+  change only after it persists and do not depend on perception at all.
 - A tail extending to longer times contains the physically meaningful reactive events.
 - The median is more robust than the mean when the distribution is heavily skewed.
 

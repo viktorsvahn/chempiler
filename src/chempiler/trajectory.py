@@ -7,7 +7,8 @@ from ase.io import read
 
 from .frame import Frame
 from .perception import build_molecules
-from .cache import make_cache_key, save_cache, load_cache, cache_n_frames
+from .cache import (make_cache_key, save_cache, load_cache, cache_n_frames,
+                    source_n_frames)
 
 
 @dataclass
@@ -514,9 +515,10 @@ def _apply_persistence(frames, persistence):
 class _LazyFrames(Sequence):
     """Frame list read from the HDF5 cache on first use.
 
-    len() is answered from the cache file without loading, so the cache-hit
-    paths of rdf(), hbonds_at(), window_counts() and the SDF functions never
-    pay for reading the frames.
+    len() is answered from the cache file without loading, so a method whose
+    own cache_file hits (rdf, msd, hbonds_at, window_counts, the per-frame
+    methods, the SDF functions) never pays for reading the frames: the frame
+    count is all its cache key needs.
     """
 
     def __init__(self, n, loader):
@@ -649,7 +651,27 @@ class ChempilerTrajectory:
                 n_frames = cache_n_frames(cache_file)
             except Exception as e:
                 print(f"[Chempiler] cache miss → rebuilding ({e})")
+                n_frames = None
             else:
+                # The key covers the build parameters and the trajectory's
+                # path, not its length, so a cache written while the run was
+                # still being appended to would be served for ever -- and
+                # every analysis downstream would quietly describe the part of
+                # the run that existed when the cache was written. Compare the
+                # two counts and rebuild when they differ. source_n_frames
+                # returns None for formats whose length is not an index
+                # lookup; the check is then skipped rather than paid for.
+                n_source = source_n_frames(self.filename)
+                expected = None if n_source is None else (
+                    n_source if max_frames is None
+                    else min(n_source, max_frames))
+                if expected is not None and n_frames != expected:
+                    print(f"[Chempiler] cache stale → rebuilding "
+                          f"({cache_file} holds {n_frames} frames, "
+                          f"{self.filename} has {n_source})")
+                    n_frames = None
+
+            if n_frames is not None:
                 def _load():
                     frames = load_cache(cache_file)
                     print(f"[Chempiler] loaded cache → {cache_file}")
@@ -782,26 +804,16 @@ class ChempilerTrajectory:
         from .segmentation import lifetime_segments
         return lifetime_segments(self.frames, formula)
 
-    def hop_species_distances(self, hop_result, formula="HO", reference="H"):
-        """Distance from each hop site to the nearest molecule of a given formula.
+    def hop_species_distances(self, hops, formula="HO", reference="tracked"):
+        """Distance from each committed transfer to the nearest molecule of a formula.
 
-        Parameters
-        ----------
-        hop_result : dict
-            Output of ``atom_hop``.
-        formula : str
-            Formula of the target species (e.g. ``"HO"``).
-        reference : {"H", "from", "to"}
-            Hop site reference: ``"H"`` (hopping atom), ``"from"`` (donor O),
-            or ``"to"`` (acceptor O).
-
-        Returns
-        -------
-        dict with keys:
-            distances, mean, n_measured, n_hops_total
+        Delegates to :func:`chempiler.defect.hop_species_distances`; takes
+        the result of :func:`~chempiler.defect.host_exchange` or
+        :func:`~chempiler.defect.defect_hops`.
         """
-        from .state_engine import hop_species_distances
-        return hop_species_distances(self.frames, hop_result, formula=formula, reference=reference)
+        from .defect import hop_species_distances
+        return hop_species_distances(self.frames, hops, formula=formula,
+                                     reference=reference)
 
     def rdf(self, *args, cache_file=None, frame_indices=None, **kwargs):
         """Compute the radial distribution function, optionally cached to disk.
@@ -847,7 +859,6 @@ class ChempilerTrajectory:
             of range, or if it is not evenly spaced and ``errors=True``.
         """
         import inspect
-        import numpy as np
         from .rdf import rdf, _result_keys, ERROR_METHOD
 
         sig = inspect.signature(rdf)
@@ -873,13 +884,15 @@ class ChempilerTrajectory:
                         f"Frame {i} missing ASE atoms. Rebuild the cache."
                     )
 
-        if cache_file is None:
+        def _compute():
             frames = _frames()
             _check_atoms(frames)
             return rdf(frames, *args, **kwargs)
 
-        import json
-        from pathlib import Path
+        if cache_file is None:
+            return _compute()
+
+        from .core.diskcache import cached_arrays, param_key
 
         params = {k: v for k, v in bound.arguments.items() if k not in ('frames', 'n_workers')}
         if not params['return_neff']:
@@ -898,34 +911,11 @@ class ChempilerTrajectory:
             # Only keyed when a strict subset is selected, so full-trajectory
             # caches stay loadable.
             params['frame_indices'] = frames_key
-        param_key = repr(sorted(params.items(), key=lambda kv: kv[0]))
 
-        path = Path(cache_file)
-        if path.exists():
-            with open(path, 'r') as f:
-                data = json.load(f)
-            if data['param_key'] != param_key:
-                raise ValueError(
-                    f"{cache_file} was computed with different rdf() "
-                    f"parameters or a different error estimator than this "
-                    f"call -- delete it to recompute, or use a different "
-                    f"cache_file.\n  cached: {data['param_key']}\n  now:    {param_key}"
-                )
-            print(f"[Chempiler] loaded RDF cache → {cache_file}")
-            return tuple(np.array(data[k]) for k in _result_keys(True, True, True, True) if k in data)
-
-        frames = _frames()
-        _check_atoms(frames)
-        result = rdf(frames, *args, **kwargs)
         keys = _result_keys(params['integrate'], params.get('errors', False),
                             params.get('return_neff', False), params.get('return_tau', False))
-        payload = {k: a.tolist() for k, a in zip(keys, result)}
-        payload['param_key'] = param_key
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, 'w') as f:
-            json.dump(payload, f, indent=2)
-        print(f"[Chempiler] saved RDF cache → {cache_file}")
-        return result
+        return cached_arrays(cache_file, param_key(**params), 'rdf', 'RDF',
+                             keys, _compute)
 
     def _resolve_frame_indices(self, frame_indices):
         """Normalise a frame selection to an index array and a cache key.
@@ -961,7 +951,28 @@ class ChempilerTrajectory:
             return idx, key
         return idx, hashlib.sha1(idx.tobytes()).hexdigest()[:16]
 
-    def nearest_distances(self, center, target, n_max, stride=1, frame_indices=None):
+    def _frame_selection(self, stride, frame_indices):
+        """Frame indices to process and their cache key.
+
+        The two spellings a per-frame method accepts -- *stride* over the
+        whole trajectory, or explicit *frame_indices* -- normalised to one
+        list, plus a compact key for it (see
+        :meth:`_resolve_frame_indices`). ``len(self.frames)`` is answered
+        from the frame cache without loading it, so this is safe to call
+        before a cache lookup.
+        """
+        n = len(self.frames)
+        if frame_indices is None:
+            # Keyed as (start, stop, step) like _resolve_frame_indices, so
+            # stride=2 and frame_indices=range(0, n, 2) share one cache.
+            return list(range(0, n, stride)), (0, n, int(stride))
+        idx, key = self._resolve_frame_indices(frame_indices)
+        if idx is None:                      # every frame, in order
+            return list(range(n)), (0, n, 1)
+        return [int(i) for i in idx], key
+
+    def nearest_distances(self, center, target, n_max, stride=1, frame_indices=None,
+                          cache_file=None):
         """Track the N smallest center-target distances over the trajectory.
 
         For each frame, resolves *center* to a single atom and *target* to
@@ -990,6 +1001,14 @@ class ChempilerTrajectory:
             Process every *stride*-th frame when *frame_indices* is None.
         frame_indices : iterable of int, optional
             Explicit frame indices to process. Overrides *stride*.
+        cache_file : str or Path, optional
+            Path to a JSON file. If it exists, the distance table is loaded
+            from it instead of recomputed; otherwise it is computed and
+            saved there. The call parameters (center, target, n_max, and
+            the frame selection) and the number of frames are stored and
+            checked on load, so a cache from a different call or
+            trajectory raises rather than being reused. Use one
+            *cache_file* per distinct call.
 
         Returns
         -------
@@ -1001,43 +1020,51 @@ class ChempilerTrajectory:
         ------
         ValueError
             If *center* does not resolve to exactly one atom in some
-            processed frame.
+            processed frame, or if *cache_file* exists but was computed
+            with different parameters.
         """
         import numpy as np
         from ase.geometry import find_mic
         from .selectors import resolve
 
-        idxs = list(
-            frame_indices if frame_indices is not None
-            else range(0, len(self.frames), stride)
-        )
+        idxs, frames_key = self._frame_selection(stride, frame_indices)
 
-        out = np.full((len(idxs), n_max), np.nan)
-        for row, fi in enumerate(idxs):
-            frame = self.frames[fi]
-            c_idx = resolve(frame, center)
-            if len(c_idx) != 1:
-                raise ValueError(
-                    f"center selector must resolve to exactly one atom, "
-                    f"got {len(c_idx)} in frame {fi}. Use a more specific "
-                    f"selector (e.g. a formula+element dict that only "
-                    f"matches one atom)."
-                )
-            t_idx = resolve(frame, target)
-            if len(t_idx) == 0:
-                continue
-            pos = frame.atoms.get_positions()
-            cell = np.asarray(frame.atoms.get_cell())
-            diff = pos[t_idx] - pos[c_idx[0]]
-            _, dists = find_mic(diff, cell, pbc=True)
-            dists.sort()
-            out[row, :min(n_max, len(dists))] = dists[:n_max]
+        def _compute():
+            out = np.full((len(idxs), n_max), np.nan)
+            for row, fi in enumerate(idxs):
+                frame = self.frames[fi]
+                c_idx = resolve(frame, center)
+                if len(c_idx) != 1:
+                    raise ValueError(
+                        f"center selector must resolve to exactly one atom, "
+                        f"got {len(c_idx)} in frame {fi}. Use a more specific "
+                        f"selector (e.g. a formula+element dict that only "
+                        f"matches one atom)."
+                    )
+                t_idx = resolve(frame, target)
+                if len(t_idx) == 0:
+                    continue
+                pos = frame.atoms.get_positions()
+                cell = np.asarray(frame.atoms.get_cell())
+                diff = pos[t_idx] - pos[c_idx[0]]
+                _, dists = find_mic(diff, cell, pbc=True)
+                dists.sort()
+                out[row, :min(n_max, len(dists))] = dists[:n_max]
+            return out
 
-        return out
+        if cache_file is None:
+            return _compute()
+
+        from .core.diskcache import cached_arrays, param_key
+
+        key = param_key(center=center, target=target, n_max=int(n_max),
+                        frames=frames_key, n_frames=len(self.frames))
+        return cached_arrays(cache_file, key, 'nearest_distances',
+                             'nearest-distance', ('distances',), _compute)
 
     def hbond_partner(self, donor_h, donor_heavy, acceptor,
                       dist_cutoff=2.5, angle_cutoff=150.0,
-                      stride=1, frame_indices=None):
+                      stride=1, frame_indices=None, cache_file=None):
         """Track the nearest linearly hydrogen-bonded acceptor to a donor H.
 
         Unlike :meth:`nearest_distances` (distance only), this applies the
@@ -1072,60 +1099,87 @@ class ChempilerTrajectory:
             Process every *stride*-th frame when *frame_indices* is None.
         frame_indices : iterable of int, optional
             Explicit frame indices to process. Overrides *stride*.
+        cache_file : str or Path, optional
+            Path to a JSON file. If it exists, the match series is loaded
+            from it instead of recomputed; otherwise it is computed and
+            saved there. The call parameters (the three selectors, both
+            cutoffs and the frame selection) and the number of frames are
+            stored and checked on load, so a cache from a different call or
+            trajectory raises rather than being reused. Use one
+            *cache_file* per distinct call.
 
         Returns
         -------
         HBondMatch
             Among all atoms satisfying both cutoffs, the closest one is
             kept per frame.
+
+        Raises
+        ------
+        ValueError
+            If *cache_file* exists but was computed with different
+            parameters.
         """
         import numpy as np
         from ase.geometry import find_mic
         from .selectors import resolve
 
-        idxs = list(
-            frame_indices if frame_indices is not None
-            else range(0, len(self.frames), stride)
-        )
+        idxs, frames_key = self._frame_selection(stride, frame_indices)
 
-        distance   = np.full(len(idxs), np.nan)
-        angle      = np.full(len(idxs), np.nan)
-        atom_index = np.full(len(idxs), -1, dtype=int)
+        def _compute():
+            distance   = np.full(len(idxs), np.nan)
+            angle      = np.full(len(idxs), np.nan)
+            atom_index = np.full(len(idxs), -1, dtype=int)
 
-        for row, fi in enumerate(idxs):
-            frame = self.frames[fi]
-            h_idx = resolve(frame, donor_h)
-            d_idx = resolve(frame, donor_heavy)
-            a_idx = resolve(frame, acceptor)
-            if len(h_idx) != 1 or len(d_idx) != 1 or len(a_idx) == 0:
-                continue
+            for row, fi in enumerate(idxs):
+                frame = self.frames[fi]
+                h_idx = resolve(frame, donor_h)
+                d_idx = resolve(frame, donor_heavy)
+                a_idx = resolve(frame, acceptor)
+                if len(h_idx) != 1 or len(d_idx) != 1 or len(a_idx) == 0:
+                    continue
 
-            pos  = frame.atoms.get_positions()
-            cell = np.asarray(frame.atoms.get_cell())
-            hi, di = int(h_idx[0]), int(d_idx[0])
+                pos  = frame.atoms.get_positions()
+                cell = np.asarray(frame.atoms.get_cell())
+                hi, di = int(h_idx[0]), int(d_idx[0])
 
-            h_to_acceptor, dist = find_mic(pos[a_idx] - pos[hi], cell, pbc=True)
-            # H->donor, not donor->H: for a linear D-H...A bond this points
-            # *back* toward D while h_to_acceptor points forward toward A,
-            # so the angle between them is ~180 deg (the standard D-H...A
-            # convention) rather than ~0 deg.
-            h_to_donor, _ = find_mic((pos[di] - pos[hi])[None], cell, pbc=True)
+                h_to_acceptor, dist = find_mic(pos[a_idx] - pos[hi], cell, pbc=True)
+                # H->donor, not donor->H: for a linear D-H...A bond this points
+                # *back* toward D while h_to_acceptor points forward toward A,
+                # so the angle between them is ~180 deg (the standard D-H...A
+                # convention) rather than ~0 deg.
+                h_to_donor, _ = find_mic((pos[di] - pos[hi])[None], cell, pbc=True)
 
-            cos_theta = (h_to_acceptor @ h_to_donor[0]) / (
-                dist * np.linalg.norm(h_to_donor[0]) + 1e-12
-            )
-            theta = np.degrees(np.arccos(np.clip(cos_theta, -1.0, 1.0)))
+                cos_theta = (h_to_acceptor @ h_to_donor[0]) / (
+                    dist * np.linalg.norm(h_to_donor[0]) + 1e-12
+                )
+                theta = np.degrees(np.arccos(np.clip(cos_theta, -1.0, 1.0)))
 
-            qualifies = (dist < dist_cutoff) & (theta > angle_cutoff)
-            if not qualifies.any():
-                continue
+                qualifies = (dist < dist_cutoff) & (theta > angle_cutoff)
+                if not qualifies.any():
+                    continue
 
-            best = np.where(qualifies)[0][np.argmin(dist[qualifies])]
-            distance[row]   = dist[best]
-            angle[row]      = theta[best]
-            atom_index[row] = a_idx[best]
+                best = np.where(qualifies)[0][np.argmin(dist[qualifies])]
+                distance[row]   = dist[best]
+                angle[row]      = theta[best]
+                atom_index[row] = a_idx[best]
 
-        return HBondMatch(distance=distance, angle=angle, atom_index=atom_index)
+            return distance, angle, atom_index
+
+        if cache_file is None:
+            return HBondMatch(*_compute())
+
+        from .core.diskcache import cached_arrays, param_key
+
+        key = param_key(donor_h=donor_h, donor_heavy=donor_heavy,
+                        acceptor=acceptor, dist_cutoff=float(dist_cutoff),
+                        angle_cutoff=float(angle_cutoff),
+                        frames=frames_key, n_frames=len(self.frames))
+        return HBondMatch(*cached_arrays(
+            cache_file, key, 'hbond_partner', 'H-bond-partner',
+            ('distance', 'angle', 'atom_index'), _compute,
+            dtypes={'atom_index': int},
+        ))
 
     def window_counts(self, center, target, windows, n_workers=1, block_size=None,
                       return_series=False, cache_file=None):
@@ -1150,65 +1204,53 @@ class ChempilerTrajectory:
         series : numpy.ndarray of shape (n_frames, n_windows)
             Only with return_series=True.
         """
+        import numpy as np
         from .rdf import window_counts, ERROR_METHOD
 
         keys = ('cn', 'cn_err', 'cn_neff') + (('series',) if return_series else ())
-        if cache_file is None:
+
+        def _compute():
             return window_counts(self.frames, center, target, windows,
                                  n_workers=n_workers, block_size=block_size,
                                  return_series=return_series)
 
-        import json
-        import numpy as np
-        from pathlib import Path
+        if cache_file is None:
+            return _compute()
 
-        param_key = repr(sorted(dict(
+        from .core.diskcache import cached_arrays, param_key
+
+        key = param_key(
             center=center, target=target,
             windows=[[float(a), float(b)] for a, b in np.asarray(windows, float).reshape(-1, 2)],
             block_size=block_size, n_frames=len(self.frames),
             error_method=ERROR_METHOD,
             **({'return_series': True} if return_series else {}),
-        ).items()))
-        path = Path(cache_file)
-        if path.exists():
-            with open(path) as f:
-                data = json.load(f)
-            if data['param_key'] != param_key:
-                raise ValueError(
-                    f"{cache_file} was computed with different window_counts() "
-                    f"parameters or frames than this call -- delete it, or use "
-                    f"a different cache_file.\n  cached: {data['param_key']}\n  now:    {param_key}"
-                )
-            print(f"[Chempiler] loaded window-count cache → {cache_file}")
-            return tuple(np.array(data[k], dtype=float) for k in keys)
+        )
+        return cached_arrays(cache_file, key, 'window_counts', 'window-count',
+                             keys, _compute)
 
-        result = window_counts(self.frames, center, target, windows,
-                               n_workers=n_workers, block_size=block_size,
-                               return_series=return_series)
-        # NaN (frames without a centre) is not valid JSON; store it as null.
-        payload = {k: np.where(np.isnan(a), None, a).tolist() for k, a in zip(keys, result)}
-        payload['param_key'] = param_key
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, 'w') as f:
-            json.dump(payload, f, indent=2)
-        print(f"[Chempiler] saved window-count cache → {cache_file}")
-        return result
-
-    def hbonds_at(self, center, r_HA=2.5, angle_min=150.0, cache_file=None):
+    def hbonds_at(self, center, r_HA=None, angle_min=None, mode=None,
+                  cache_file=None):
         """H-bonds accepted and donated by a chosen atom or molecule, per frame.
 
         Delegates to :func:`chempiler.hbond.hbonds_at`; see that function
-        for the criterion and the forms *center* can take.
+        for the forms *center* can take, and the
+        :mod:`chempiler.hbond` module docstring for the H-bond
+        definitions *mode* selects and the papers they come from.
 
         Parameters
         ----------
+        mode : str or HBondCriterion, optional
+            H-bond definition, defaulting to
+            :data:`chempiler.hbond.DEFAULT_HBOND_MODE`.
         cache_file : str or Path, optional
             Path to a JSON file. If it exists, the result is loaded from
             it instead of recomputing; otherwise it is computed and saved
-            there. The call parameters (center, r_HA, angle_min) and the
-            number of frames are stored and checked on load, so a cache
-            from a different call or trajectory raises rather than being
-            reused. Use one *cache_file* per distinct call.
+            there. *center*, the resolved criterion with all its cutoffs,
+            and the number of frames are stored and checked on load, so a
+            cache from a different call, a different definition or another
+            trajectory raises rather than being reused. Use one
+            *cache_file* per distinct call.
 
         Returns
         -------
@@ -1220,36 +1262,29 @@ class ChempilerTrajectory:
             If *cache_file* exists but was computed with different
             parameters or a different number of frames.
         """
-        from .hbond import hbonds_at, HBondCounts
+        from .hbond import hbonds_at, HBondCounts, hbond_criterion
+
+        crit = hbond_criterion(mode, r_HA=r_HA, angle_min=angle_min)
+
+        def _compute():
+            return hbonds_at(self.frames, center, mode=crit)
 
         if cache_file is None:
-            return hbonds_at(self.frames, center, r_HA=r_HA, angle_min=angle_min)
+            return _compute()
 
-        from pathlib import Path
+        from .core.diskcache import cached_result, param_key
 
-        param_key = repr(sorted(dict(center=center, r_HA=float(r_HA),
-                                     angle_min=float(angle_min),
-                                     n_frames=len(self.frames)).items()))
-        path = Path(cache_file)
-        if path.exists():
-            counts, cached_key = HBondCounts.load(path)
-            if cached_key != param_key:
-                raise ValueError(
-                    f"{cache_file} was computed with different hbonds_at() "
-                    f"parameters or frames than this call -- delete it, or use "
-                    f"a different cache_file.\n  cached: {cached_key}\n  now:    {param_key}"
-                )
-            print(f"[Chempiler] loaded H-bond cache → {cache_file}")
-            return counts
-
-        counts = hbonds_at(self.frames, center, r_HA=r_HA, angle_min=angle_min)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        counts.save(path, param_key)
-        print(f"[Chempiler] saved H-bond cache → {cache_file}")
-        return counts
+        key = param_key(center=center, criterion=crit.name,
+                        **crit.parameters,
+                        n_frames=len(self.frames))
+        return cached_result(
+            cache_file, key, 'hbonds_at', 'H-bond', _compute,
+            load=HBondCounts.load,
+            save=lambda counts, path, k: counts.save(path, k),
+        )
 
     def nearest_neighbor_angles(self, center, align_to, target, n_max=4,
-                                stride=1, frame_indices=None):
+                                stride=1, frame_indices=None, cache_file=None):
         """Track the n_max nearest targets to a centre, and their donor-H...acceptor angle.
 
         A distance-only, un-opinionated generalisation of
@@ -1283,6 +1318,14 @@ class ChempilerTrajectory:
             Process every *stride*-th frame when *frame_indices* is None.
         frame_indices : iterable of int, optional
             Explicit frame indices to process. Overrides *stride*.
+        cache_file : str or Path, optional
+            Path to a JSON file. If it exists, the table is loaded from it
+            instead of recomputed; otherwise it is computed and saved
+            there. The call parameters (the three selectors, *n_max* and
+            the frame selection) and the number of frames are stored and
+            checked on load, so a cache from a different call or
+            trajectory raises rather than being reused. Use one
+            *cache_file* per distinct call.
 
         Returns
         -------
@@ -1291,61 +1334,91 @@ class ChempilerTrajectory:
             ``angle_1..angle_{n_max}``, ``atom_1..atom_{n_max}``, ranked
             by distance (rank 1 = closest). Frames with fewer than
             *n_max* candidates are dropped.
+
+        Raises
+        ------
+        ValueError
+            If *cache_file* exists but was computed with different
+            parameters.
         """
         import numpy as np
         import pandas as pd
         from ase.geometry import find_mic
         from .selectors import resolve
 
-        idxs = list(
-            frame_indices if frame_indices is not None
-            else range(0, len(self.frames), stride)
+        idxs, frames_key = self._frame_selection(stride, frame_indices)
+
+        def _compute():
+            rows = []
+            for fi in idxs:
+                frame = self.frames[fi]
+                c_idx = resolve(frame, center)
+                a_idx = resolve(frame, align_to)
+                t_idx = resolve(frame, target)
+                if len(c_idx) != 1 or len(a_idx) == 0 or len(t_idx) < n_max:
+                    continue
+
+                pos  = frame.atoms.get_positions()
+                cell = np.asarray(frame.atoms.get_cell())
+                ci   = int(c_idx[0])
+
+                mol_atoms = frame.molecules[int(frame.atom_to_mol[ci])]
+                a_in_mol  = [a for a in mol_atoms if a in set(a_idx.tolist())]
+                if not a_in_mol:
+                    continue
+                ai = a_in_mol[0]
+
+                c_to_t, c_dist = find_mic(pos[t_idx] - pos[ci], cell, pbc=True)
+                pool = np.argsort(c_dist)[:n_max]     # ranked by distance, closest first
+                pool_atoms = t_idx[pool]
+                pool_dist  = c_dist[pool]
+
+                # donor_heavy-H...acceptor angle for each pool member, vertex
+                # at align_to: ~180 deg linear, smaller = bent to the side.
+                h_to_acceptor, _ = find_mic(pos[pool_atoms] - pos[ai], cell, pbc=True)
+                h_to_donor, _    = find_mic((pos[ci] - pos[ai])[None], cell, pbc=True)
+                cos_theta = (h_to_acceptor @ h_to_donor[0]) / (
+                    np.linalg.norm(h_to_acceptor, axis=1) * np.linalg.norm(h_to_donor[0]) + 1e-12
+                )
+                pool_angle = np.degrees(np.arccos(np.clip(cos_theta, -1.0, 1.0)))
+
+                row = {'frame': fi}
+                for rank in range(n_max):
+                    row[f'dist_{rank+1}']  = pool_dist[rank]
+                    row[f'angle_{rank+1}'] = pool_angle[rank]
+                    row[f'atom_{rank+1}']  = int(pool_atoms[rank])
+                rows.append(row)
+
+            return pd.DataFrame(rows).set_index('frame')
+
+        if cache_file is None:
+            return _compute()
+
+        from .core.diskcache import cached_arrays, param_key
+
+        # One JSON key per DataFrame column, in the order the rows are built.
+        columns = [f'{what}_{rank + 1}' for rank in range(n_max)
+                   for what in ('dist', 'angle', 'atom')]
+
+        def _compute_columns():
+            df = _compute()
+            return ((df.index.to_numpy(),)
+                    + tuple(df[c].to_numpy() for c in columns))
+
+        key = param_key(center=center, align_to=align_to, target=target,
+                        n_max=int(n_max), frames=frames_key,
+                        n_frames=len(self.frames))
+        values = cached_arrays(
+            cache_file, key, 'nearest_neighbor_angles', 'neighbour-angle',
+            ('frame',) + tuple(columns), _compute_columns,
+            dtypes={'frame': int,
+                    **{c: int for c in columns if c.startswith('atom_')}},
         )
-        rows = []
-
-        for fi in idxs:
-            frame = self.frames[fi]
-            c_idx = resolve(frame, center)
-            a_idx = resolve(frame, align_to)
-            t_idx = resolve(frame, target)
-            if len(c_idx) != 1 or len(a_idx) == 0 or len(t_idx) < n_max:
-                continue
-
-            pos  = frame.atoms.get_positions()
-            cell = np.asarray(frame.atoms.get_cell())
-            ci   = int(c_idx[0])
-
-            mol_atoms = frame.molecules[int(frame.atom_to_mol[ci])]
-            a_in_mol  = [a for a in mol_atoms if a in set(a_idx.tolist())]
-            if not a_in_mol:
-                continue
-            ai = a_in_mol[0]
-
-            c_to_t, c_dist = find_mic(pos[t_idx] - pos[ci], cell, pbc=True)
-            pool = np.argsort(c_dist)[:n_max]     # ranked by distance, closest first
-            pool_atoms = t_idx[pool]
-            pool_dist  = c_dist[pool]
-
-            # donor_heavy-H...acceptor angle for each pool member, vertex
-            # at align_to: ~180 deg linear, smaller = bent to the side.
-            h_to_acceptor, _ = find_mic(pos[pool_atoms] - pos[ai], cell, pbc=True)
-            h_to_donor, _    = find_mic((pos[ci] - pos[ai])[None], cell, pbc=True)
-            cos_theta = (h_to_acceptor @ h_to_donor[0]) / (
-                np.linalg.norm(h_to_acceptor, axis=1) * np.linalg.norm(h_to_donor[0]) + 1e-12
-            )
-            pool_angle = np.degrees(np.arccos(np.clip(cos_theta, -1.0, 1.0)))
-
-            row = {'frame': fi}
-            for rank in range(n_max):
-                row[f'dist_{rank+1}']  = pool_dist[rank]
-                row[f'angle_{rank+1}'] = pool_angle[rank]
-                row[f'atom_{rank+1}']  = int(pool_atoms[rank])
-            rows.append(row)
-
-        return pd.DataFrame(rows).set_index('frame')
+        return pd.DataFrame(dict(zip(columns, values[1:])),
+                            index=pd.Index(values[0], name='frame'))
 
     def msd(self, formula, max_lag=None, correlation_time=None, buffer=5,
-            block_size=None, n_blocks=None, dt=None):
+            block_size=None, n_blocks=None, dt=None, cache_file=None):
         """Compute the mean squared displacement for a molecular species.
 
         Molecules are tracked within their lifetime segments using minimum-image
@@ -1365,6 +1438,19 @@ class ChempilerTrajectory:
             :class:`UserWarning` as they may represent spurious intermediates.
         buffer : int
             Safety factor applied to *correlation_time* (default 5).
+        cache_file : str or Path, optional
+            Path to a JSON file. If it exists, the curve is loaded from it
+            instead of being recomputed; otherwise it is computed and saved
+            there. Molecule tracking is the expensive part of an MSD and it
+            scales with the trajectory, so this is worth setting for
+            anything but a quick look. The call parameters (formula,
+            max_lag, block_size, n_blocks, dt) and the number of frames are
+            stored and checked on load, so a cache from a different call or
+            trajectory raises rather than being reused. Use one
+            *cache_file* per distinct call (e.g. one per species).
+            *correlation_time* and *buffer* are not part of the key -- they
+            only control the short-segment warning, which is therefore
+            emitted on a miss and not on a hit.
 
         Returns
         -------
@@ -1374,11 +1460,244 @@ class ChempilerTrajectory:
             Mean squared displacement in Å² at each lag.
         n_samples : numpy.ndarray
             Number of displacement samples at each lag (larger = more reliable).
+        stderr : numpy.ndarray
+            Block-averaged standard error, only with *block_size* or
+            *n_blocks*.
+
+        Raises
+        ------
+        ValueError
+            If *cache_file* exists but was computed with different
+            parameters or a different number of frames.
         """
         from .msd import msd
-        return msd(self.frames, formula, max_lag=max_lag,
-                   correlation_time=correlation_time, buffer=buffer,
-                   block_size=block_size, n_blocks=n_blocks, dt=dt)
+
+        def _compute():
+            return msd(self.frames, formula, max_lag=max_lag,
+                       correlation_time=correlation_time, buffer=buffer,
+                       block_size=block_size, n_blocks=n_blocks, dt=dt)
+
+        if cache_file is None:
+            return _compute()
+
+        from .core.diskcache import cached_arrays, param_key
+
+        blocked = block_size is not None or n_blocks is not None
+        keys = ('lags', 'msd', 'n_samples') + (('stderr',) if blocked else ())
+        key = param_key(formula=formula, max_lag=max_lag,
+                        block_size=block_size, n_blocks=n_blocks,
+                        dt=dt, n_frames=len(self.frames))
+        return cached_arrays(cache_file, key, 'msd', 'MSD', keys, _compute,
+                             dtypes={'n_samples': int})
+
+    def transfer_coordinate(self, tracked="H", host="O", reference=None,
+                            charge=-1, cache_file=None):
+        """Tuckerman's asymmetric stretch coordinate, per frame per proton.
+
+        Delegates to :func:`chempiler.defect.transfer_coordinate`; see that
+        function for the definition, the parameters and the caching.
+
+        Returns
+        -------
+        delta : numpy.ndarray of shape (n_frames, n_tracked)
+            ``d(H, O_donor) - d(H, O_acceptor)`` in Å, ``<= 0`` unless
+            *reference* is given, which makes the sign meaningful.
+        donor, acceptor : numpy.ndarray, int
+            Indices of the two nearest host atoms, nearest first.
+        """
+        from .defect import transfer_coordinate
+        return transfer_coordinate(self.frames, tracked=tracked, host=host,
+                                   reference=reference, charge=charge,
+                                   cache_file=cache_file)
+
+    # --- defect transport -------------------------------------------------
+    #
+    # Thin delegations to :mod:`chempiler.defect`. Note that the
+    # ``persistence`` of :meth:`build` and the ``persistence`` of
+    # :meth:`defect_track` are different filters on different things: the
+    # first de-blips the perceived molecular connectivity, the second sets
+    # the chemical commitment time of a defect transfer. The defect
+    # analyses never read perception, so :meth:`build`'s value has no
+    # effect on any of them.
+
+    def defect_identity(self, host="O", tracked="H", reference=None,
+                        charge=-1, n_defects=1, cutoff=None, sample=20,
+                        verbose=True, cache_file=None):
+        """Locate a coordination defect in every frame, from geometry alone.
+
+        Delegates to :func:`chempiler.defect.defect_identity`; see that
+        function for the definition, the parameters and the caching.
+        """
+        from .defect import defect_identity
+        return defect_identity(self.frames, host=host, tracked=tracked,
+                               reference=reference, charge=charge,
+                               n_defects=n_defects, cutoff=cutoff,
+                               sample=sample, verbose=verbose,
+                               cache_file=cache_file)
+
+    def defect_track(self, persistence=None, tau_commit=None, dt=None,
+                     identity=None, verbose=True, cache_file=None,
+                     **identity_kwargs):
+        """Continuous defect trajectory, split into vehicular and structural.
+
+        Delegates to :func:`chempiler.defect.defect_track`; see that
+        function for the parameters, the commitment filter and the
+        caching.
+        """
+        from .defect import defect_track
+        return defect_track(self.frames, persistence=persistence,
+                            tau_commit=tau_commit, dt=dt, identity=identity,
+                            verbose=verbose, cache_file=cache_file,
+                            **identity_kwargs)
+
+    def defect_hops(self, track, concerted_window=None, dt=None):
+        """Committed hopping statistics of a defect track.
+
+        Delegates to :func:`chempiler.defect.defect_hops`.
+        """
+        from .defect import defect_hops
+        return defect_hops(track, concerted_window=concerted_window, dt=dt)
+
+    def defect_hbonds(self, identity, r_HA=None, angle_min=None, mode=None,
+                      verbose=True, cache_file=None):
+        """H-bonds accepted and donated by the defect, per frame.
+
+        Takes either the :class:`~chempiler.defect.DefectIdentity` or the
+        :class:`~chempiler.defect.DefectTrack` it was filtered into.
+        *mode* selects the H-bond definition, as in
+        :meth:`hbonds_at`. Delegates to
+        :func:`chempiler.defect.defect_hbonds`.
+        """
+        from .defect import defect_hbonds
+        return defect_hbonds(self.frames, identity, r_HA=r_HA,
+                             angle_min=angle_min, mode=mode, verbose=verbose,
+                             cache_file=cache_file)
+
+    def defect_hemibonds(self, identity, mode=None, verbose=True,
+                         cache_file=None, **overrides):
+        """Hemibonds made by the defect, per frame.
+
+        Takes either the :class:`~chempiler.defect.DefectIdentity` or the
+        :class:`~chempiler.defect.DefectTrack` it was filtered into.
+        *mode* selects the definition; see :mod:`chempiler.hemibond` for
+        what its bounds mean. Delegates to
+        :func:`chempiler.hemibond.defect_hemibonds`.
+        """
+        from .hemibond import defect_hemibonds
+        return defect_hemibonds(self.frames, identity, mode=mode,
+                                verbose=verbose, cache_file=cache_file,
+                                **overrides)
+
+    def hemibond_profile(self, identity, edges, mode=None, verbose=True,
+                         cache_file=None, **overrides):
+        """The hemibond criterion resolved in the O*...O_w distance.
+
+        Delegates to :func:`chempiler.hemibond.hemibond_profile`.
+        """
+        from .hemibond import hemibond_profile
+        return hemibond_profile(self.frames, identity, edges, mode=mode,
+                                verbose=verbose, cache_file=cache_file,
+                                **overrides)
+
+    def defect_contacts(self, identity, r_max=2.5):
+        """Distance-only count of foreign tracked atoms near the defect.
+
+        Takes an identity or a track. Delegates to
+        :func:`chempiler.defect.defect_contacts`.
+        """
+        from .defect import defect_contacts
+        return defect_contacts(self.frames, identity, r_max=r_max)
+
+    def defect_rdf(self, identity, target="O", r_max=6.0, dr=0.02,
+                   exclude_own=True):
+        """Radial distribution function around the defect host.
+
+        Takes an identity or a track. Delegates to
+        :func:`chempiler.defect.defect_rdf`.
+        """
+        from .defect import defect_rdf
+        return defect_rdf(self.frames, identity, target=target, r_max=r_max,
+                          dr=dr, exclude_own=exclude_own)
+
+    def defect_msd(self, track, max_lag=None, block_size=None, n_blocks=None,
+                   dt=None):
+        """MSD of the defect, split into vehicular and structural parts.
+
+        Delegates to :func:`chempiler.defect.defect_msd`.
+        """
+        from .defect import defect_msd
+        return defect_msd(track, max_lag=max_lag, block_size=block_size,
+                          n_blocks=n_blocks, dt=dt)
+
+    def defect_van_hove(self, track, lags=(1, 10, 50, 200), rmax=None,
+                        dr=0.1, kde=False, kde_bandwidth=None, dt=None):
+        """Self Van Hove function of the defect, split like ``defect_msd``.
+
+        Delegates to :func:`chempiler.defect.defect_van_hove`.
+        """
+        from .defect import defect_van_hove
+        return defect_van_hove(track, lags=lags, rmax=rmax, dr=dr, kde=kde,
+                               kde_bandwidth=kde_bandwidth, dt=dt)
+
+    def van_hove(self, formula, lags=(1, 10, 50, 200), rmax=None, dr=0.1,
+                 return_peaks=False, return_n=False, kde=False,
+                 kde_bandwidth=None, stitch=False, stitch_max_gap=50,
+                 stitch_max_jump=4.0, cache_file=None):
+        """Self Van Hove function p(r, τ) = 4πr² G_s(r, τ) of a species.
+
+        Delegates to :func:`chempiler.vanhove.van_hove`; see there for the
+        parameters, the return values and *cache_file*.
+        """
+        from .vanhove import van_hove
+        return van_hove(self.frames, formula, lags=lags, rmax=rmax, dr=dr,
+                        return_peaks=return_peaks, return_n=return_n, kde=kde,
+                        kde_bandwidth=kde_bandwidth, stitch=stitch,
+                        stitch_max_gap=stitch_max_gap,
+                        stitch_max_jump=stitch_max_jump,
+                        cache_file=cache_file)
+
+    def defect_diffusion(self, track, fit_window=None, n_blocks=5, dt=None,
+                         dt_unit="ps", host_reference=False, dimensionality=3,
+                         max_lag=None, verbose=True):
+        """Diffusion coefficient of the defect from the slope of its MSD.
+
+        Delegates to :func:`chempiler.defect.defect_diffusion`, passing
+        this trajectory's frames so that ``host_reference=True`` and the
+        box length for :func:`chempiler.defect.yeh_hummer` work without a
+        second argument.
+        """
+        from .defect import defect_diffusion
+        return defect_diffusion(track, fit_window=fit_window,
+                                n_blocks=n_blocks, dt=dt, dt_unit=dt_unit,
+                                host_reference=host_reference,
+                                frames=self.frames,
+                                dimensionality=dimensionality,
+                                max_lag=max_lag, verbose=verbose)
+
+    def host_exchange(self, tracked="H", host="O", persistence=None,
+                      tau_commit=None, dt=None, cutoff=None, verbose=True,
+                      cache_file=None):
+        """Committed host-to-host transfers of every tracked atom.
+
+        The defect-free counterpart of :meth:`defect_track`, sharing its
+        commitment filter. Delegates to
+        :func:`chempiler.defect.host_exchange`.
+        """
+        from .defect import host_exchange
+        return host_exchange(self.frames, tracked=tracked, host=host,
+                             persistence=persistence, tau_commit=tau_commit,
+                             dt=dt, cutoff=cutoff, verbose=verbose,
+                             cache_file=cache_file)
+
+    def scan_persistence(self, identity, values, dt=None, diffusion=False):
+        """Commitment diagnostics as a function of the persistence threshold.
+
+        Delegates to :func:`chempiler.defect.scan_persistence`, passing
+        this trajectory's frames so ``diffusion=True`` works directly.
+        """
+        from .defect import scan_persistence
+        return scan_persistence(identity, values, dt=dt, frames=self.frames,
+                                diffusion=diffusion)
 
     def extract_segments(self, formula, output_dir='.', vacuum=False,
                          center=False, center_instance=0, center_on=None):
@@ -1623,7 +1942,7 @@ class ChempilerTrajectory:
         win_end = min(n, boundary + buffer)
         return self.frames[win_start:win_end], boundary
 
-    def bond_events(self, stride=1):
+    def bond_events(self, stride=1, cache_file=None):
         """Return bond formation and breaking events across the trajectory.
 
         Compares the covalent bond set between consecutive sampled frames and
@@ -1634,6 +1953,13 @@ class ChempilerTrajectory:
         ----------
         stride : int
             Compare every *stride* frames (default 1 = every frame).
+        cache_file : str or Path, optional
+            Path to a JSON file. If it exists, the event list is loaded
+            from it instead of recomputed; otherwise it is computed and
+            saved there. *stride*, the bond scale and the number of frames
+            are stored and checked on load, so a cache from a different
+            call or trajectory raises rather than being reused. Worth
+            setting: this re-runs bond perception on every sampled frame.
 
         Returns
         -------
@@ -1645,30 +1971,56 @@ class ChempilerTrajectory:
                     'formed': [(i, j, si, sj)],  # new bonds (atom indices + symbols)
                     'broken': [(i, j, si, sj)],  # lost bonds
                 }
+
+        Raises
+        ------
+        ValueError
+            If *cache_file* exists but was computed with a different
+            *stride*, bond scale or number of frames.
         """
         from .perception import get_bonds
-        events = []
-        indices = range(0, len(self.frames), stride)
-        prev_bonds = None
-        prev_fi = None
-        for fi in indices:
-            frame = self.frames[fi]
-            curr = get_bonds(frame.atoms, bond_scale=self.covalent_scale)
-            if prev_bonds is not None:
-                formed = curr - prev_bonds
-                broken = prev_bonds - curr
-                if formed or broken:
-                    syms = frame.atoms.get_chemical_symbols()
-                    events.append({
-                        'frame': fi,
-                        'formed': [(i, j, syms[i], syms[j]) for i, j in sorted(formed)],
-                        'broken': [(i, j, syms[i], syms[j]) for i, j in sorted(broken)],
-                    })
-            prev_bonds = curr
-            prev_fi = fi
-        return events
 
-    def frames_at_distance(self, center, target, r_min, r_max, stride=1):
+        def _compute():
+            events = []
+            indices = range(0, len(self.frames), stride)
+            prev_bonds = None
+            for fi in indices:
+                frame = self.frames[fi]
+                curr = get_bonds(frame.atoms, bond_scale=self.covalent_scale)
+                if prev_bonds is not None:
+                    formed = curr - prev_bonds
+                    broken = prev_bonds - curr
+                    if formed or broken:
+                        syms = frame.atoms.get_chemical_symbols()
+                        events.append({
+                            'frame': fi,
+                            'formed': [(i, j, syms[i], syms[j]) for i, j in sorted(formed)],
+                            'broken': [(i, j, syms[i], syms[j]) for i, j in sorted(broken)],
+                        })
+                prev_bonds = curr
+            return events
+
+        if cache_file is None:
+            return _compute()
+
+        from .core.diskcache import cached_json, param_key, retuple
+
+        key = param_key(stride=int(stride),
+                        covalent_scale=float(self.covalent_scale),
+                        n_frames=len(self.frames))
+
+        def _restore(events):
+            # JSON has no tuples: put the bond quadruplets back.
+            return [{'frame': e['frame'],
+                     'formed': [retuple(b) for b in e['formed']],
+                     'broken': [retuple(b) for b in e['broken']]}
+                    for e in events]
+
+        return cached_json(cache_file, key, 'bond_events', 'bond-event',
+                           _compute, restore=_restore)
+
+    def frames_at_distance(self, center, target, r_min, r_max, stride=1,
+                           cache_file=None):
         """Find frames where any center–target atom pair has distance in [r_min, r_max].
 
         Useful for extracting representative geometries at a specific RDF peak
@@ -1685,6 +2037,14 @@ class ChempilerTrajectory:
             Distance window in Å.
         stride : int
             Check every *stride* frames (default 1).
+        cache_file : str or Path, optional
+            Path to a JSON file. If it exists, the hit list is loaded from
+            it instead of recomputed; otherwise it is computed and saved
+            there. The call parameters (center, target, the distance window
+            and *stride*) and the number of frames are stored and checked
+            on load, so a cache from a different call or trajectory raises
+            rather than being reused. Use one *cache_file* per distinct
+            call.
 
         Returns
         -------
@@ -1699,44 +2059,63 @@ class ChempilerTrajectory:
                 }
 
             Pairs are deduplicated when center == target (only i < j reported).
+
+        Raises
+        ------
+        ValueError
+            If *cache_file* exists but was computed with different
+            parameters.
         """
         import numpy as np
         from .selectors import resolve
-        hits = []
-        for fi in range(0, len(self.frames), stride):
-            frame = self.frames[fi]
-            atoms = frame.atoms
-            pos = atoms.get_positions()
-            cell = np.asarray(atoms.get_cell())
-            inv_cell = np.linalg.inv(cell)
 
-            c_idx = resolve(frame, center)
-            t_idx = resolve(frame, target)
-            same = len(c_idx) == len(t_idx) and np.array_equal(c_idx, t_idx)
-            if len(c_idx) == 0 or len(t_idx) == 0:
-                continue
+        def _compute():
+            hits = []
+            for fi in range(0, len(self.frames), stride):
+                frame = self.frames[fi]
+                atoms = frame.atoms
+                pos = atoms.get_positions()
+                cell = np.asarray(atoms.get_cell())
+                inv_cell = np.linalg.inv(cell)
 
-            pc = pos[c_idx]           # (Nc, 3)
-            pt = pos[t_idx]           # (Nt, 3)
-            diff = pt[None, :, :] - pc[:, None, :]          # (Nc, Nt, 3)
-            frac = diff @ inv_cell
-            frac -= np.round(frac)
-            dists = np.linalg.norm(frac @ cell, axis=-1)    # (Nc, Nt)
+                c_idx = resolve(frame, center)
+                t_idx = resolve(frame, target)
+                same = len(c_idx) == len(t_idx) and np.array_equal(c_idx, t_idx)
+                if len(c_idx) == 0 or len(t_idx) == 0:
+                    continue
 
-            mask = (dists >= r_min) & (dists <= r_max)
-            if same:
-                # exclude self-pairs and keep only i < j
-                for ci, ti in zip(*np.where(mask)):
-                    ai, aj = int(c_idx[ci]), int(t_idx[ti])
-                    if ai < aj:
-                        hits.append({'frame': fi, 'center_atom': ai,
-                                     'target_atom': aj, 'distance': float(dists[ci, ti])})
-            else:
-                for ci, ti in zip(*np.where(mask)):
-                    hits.append({'frame': fi, 'center_atom': int(c_idx[ci]),
-                                 'target_atom': int(t_idx[ti]),
-                                 'distance': float(dists[ci, ti])})
-        return hits
+                pc = pos[c_idx]           # (Nc, 3)
+                pt = pos[t_idx]           # (Nt, 3)
+                diff = pt[None, :, :] - pc[:, None, :]          # (Nc, Nt, 3)
+                frac = diff @ inv_cell
+                frac -= np.round(frac)
+                dists = np.linalg.norm(frac @ cell, axis=-1)    # (Nc, Nt)
+
+                mask = (dists >= r_min) & (dists <= r_max)
+                if same:
+                    # exclude self-pairs and keep only i < j
+                    for ci, ti in zip(*np.where(mask)):
+                        ai, aj = int(c_idx[ci]), int(t_idx[ti])
+                        if ai < aj:
+                            hits.append({'frame': fi, 'center_atom': ai,
+                                         'target_atom': aj, 'distance': float(dists[ci, ti])})
+                else:
+                    for ci, ti in zip(*np.where(mask)):
+                        hits.append({'frame': fi, 'center_atom': int(c_idx[ci]),
+                                     'target_atom': int(t_idx[ti]),
+                                     'distance': float(dists[ci, ti])})
+            return hits
+
+        if cache_file is None:
+            return _compute()
+
+        from .core.diskcache import cached_json, param_key
+
+        key = param_key(center=center, target=target, r_min=float(r_min),
+                        r_max=float(r_max), stride=int(stride),
+                        n_frames=len(self.frames))
+        return cached_json(cache_file, key, 'frames_at_distance',
+                           'distance-window', _compute)
 
     def rdf_peak_environments(self, center, target, rdf,
                                n_per_peak=3,

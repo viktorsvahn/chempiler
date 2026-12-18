@@ -130,13 +130,11 @@ class TestVanHovePhysics:
         assert abs(peak - 1.0) < 0.2, f"Peak at {peak:.2f} Å, expected ~1.0 Å"
 
     def test_normalisation_approximately_one(self):
-        # ∫ G_s(r) 4π r² dr ≈ 1
+        # van_hove returns p(r) = 4πr² G_s(r), so ∫ p(r) dr = 1
         frames = moving_h2o_frames(50, v=0.3)
         dr = 0.05
-        r, G = van_hove(frames, "H2O", lags=[1], rmax=6.0, dr=dr)
-        shell = 4 * np.pi * r ** 2 * dr
-        integral = (G[0] * shell).sum()
-        assert abs(integral - 1.0) < 0.1
+        r, p = van_hove(frames, "H2O", lags=[1], rmax=6.0, dr=dr)
+        assert abs(p[0].sum() * dr - 1.0) < 1e-9
 
 
 # ============================================================
@@ -180,22 +178,73 @@ class TestVanHoveIntegration:
         assert (G >= 0).all()
 
     def test_mean_displacement_grows_with_lag(self, water_frames):
-        # G_s(r) is monotonically decreasing for Gaussian displacements, so
-        # comparing peak positions is meaningless. Use the mean displacement
-        # <r> = ∫ r G_s 4πr² dr / ∫ G_s 4πr² dr instead.
+        # Mean displacement <r> = ∫ r p(r) dr, with p = 4πr² G_s.
         dr = 0.1
-        r, G = van_hove(water_frames, "H2O", lags=[1, 200], rmax=8.0, dr=dr)
-        shell = 4 * np.pi * r ** 2 * dr
+        r, p = van_hove(water_frames, "H2O", lags=[1, 200], rmax=8.0, dr=dr)
 
-        def mean_r(Gi):
-            total = (Gi * shell).sum()
-            return (r * Gi * shell).sum() / total if total > 0 else 0.0
+        def mean_r(pi):
+            total = pi.sum()
+            return (r * pi).sum() / total if total > 0 else 0.0
 
-        assert mean_r(G[1]) > mean_r(G[0])
+        assert mean_r(p[1]) > mean_r(p[0])
 
     def test_normalisation_real_trajectory(self, water_frames):
+        # ∫ p dr = 1 over the binned samples (rmax cuts off the far tail)
         dr = 0.1
-        r, G = van_hove(water_frames, "H2O", lags=[10], rmax=6.0, dr=dr)
-        shell = 4 * np.pi * r ** 2 * dr
-        integral = (G[0] * shell).sum()
-        assert 0.5 < integral < 1.5
+        r, p = van_hove(water_frames, "H2O", lags=[10], rmax=6.0, dr=dr)
+        assert abs(p[0].sum() * dr - 1.0) < 1e-9
+
+
+# ============================================================
+# result caching — van_hove(cache_file=...)
+# ============================================================
+
+class TestVanHoveCache:
+
+    def test_round_trip(self, tmp_path):
+        frames = moving_h2o_frames(12)
+        cache = tmp_path / "vh.json"
+        r, p = van_hove(frames, "H2O", lags=[1, 2], rmax=5.0, dr=0.2,
+                        cache_file=cache)
+        assert cache.exists()
+        r2, p2 = van_hove(frames, "H2O", lags=[1, 2], rmax=5.0, dr=0.2,
+                          cache_file=cache)
+        np.testing.assert_allclose(r, r2)
+        np.testing.assert_allclose(p, p2)       # p is 2D: (len(lags), len(r))
+        assert p2.shape == (2, len(r))
+
+    def test_optional_returns_round_trip(self, tmp_path):
+        frames = moving_h2o_frames(12)
+        cache = tmp_path / "vh.json"
+        result = van_hove(frames, "H2O", lags=[1, 2], rmax=5.0, dr=0.2,
+                          return_peaks=True, return_n=True, cache_file=cache)
+        assert len(result) == 4
+        loaded = van_hove(frames, "H2O", lags=[1, 2], rmax=5.0, dr=0.2,
+                          return_peaks=True, return_n=True, cache_file=cache)
+        for a, b in zip(result, loaded):
+            np.testing.assert_allclose(a, b)
+        assert loaded[3].dtype.kind == "i"      # n_origins stays integer
+
+    def test_cache_without_peaks_is_not_reused_for_peaks(self, tmp_path):
+        frames = moving_h2o_frames(12)
+        cache = tmp_path / "vh.json"
+        van_hove(frames, "H2O", lags=[1], rmax=5.0, dr=0.2, cache_file=cache)
+        with pytest.raises(ValueError, match="different van_hove"):
+            van_hove(frames, "H2O", lags=[1], rmax=5.0, dr=0.2,
+                     return_peaks=True, cache_file=cache)
+
+    def test_different_lags_raise(self, tmp_path):
+        frames = moving_h2o_frames(12)
+        cache = tmp_path / "vh.json"
+        van_hove(frames, "H2O", lags=[1, 2], rmax=5.0, dr=0.2, cache_file=cache)
+        with pytest.raises(ValueError, match="different van_hove"):
+            van_hove(frames, "H2O", lags=[1, 3], rmax=5.0, dr=0.2,
+                     cache_file=cache)
+
+    def test_cache_from_another_trajectory_raises(self, tmp_path):
+        cache = tmp_path / "vh.json"
+        van_hove(moving_h2o_frames(12), "H2O", lags=[1], rmax=5.0, dr=0.2,
+                 cache_file=cache)
+        with pytest.raises(ValueError, match="different van_hove"):
+            van_hove(moving_h2o_frames(10), "H2O", lags=[1], rmax=5.0, dr=0.2,
+                     cache_file=cache)

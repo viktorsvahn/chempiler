@@ -111,6 +111,23 @@ print(f"Samples at lag 1: {n_samples[0]:.0f},  at max lag: {n_samples[-1]:.0f}")
 
 ---
 
+## Caching the curve
+
+Tracking molecules over a long trajectory is the expensive part of an MSD, so pass a
+`cache_file` and the second call loads it:
+
+```python
+lags, msd_vals, n = traj.msd("H2O", max_lag=200, cache_file="msd_H2O.json")
+lags, msd_vals, n = traj.msd("H2O", max_lag=200, cache_file="msd_H2O.json")  # loaded
+```
+
+One file per species or per `max_lag`/`dt`/block setting: those are stored in the file
+and a mismatch raises rather than returning another call's curve. `correlation_time` is
+not part of the key — it only controls the short-segment warning, which therefore
+appears on the first (computing) call.
+
+---
+
 ## Next steps
 
 - [05 — Segmentation](05_segmentation.md): restrict MSD to stable compositional windows

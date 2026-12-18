@@ -229,3 +229,34 @@ class TestLifetimeSegmentsIntegration:
         )
         t.build(cache_file=str(TESTS_DIR / "cache_file.h5"))
         assert t.lifetime_segments("HO") == fn(water_frames, "HO")
+
+
+# ============================================================
+# result caching — stitch_identity_tracks(cache_file=...)
+# ============================================================
+
+class TestStitchCache:
+
+    def test_round_trip(self, water_frames, tmp_path):
+        from chempiler.segmentation import stitch_identity_tracks
+        frames = water_frames[:100]
+        cache = tmp_path / "stitch.json"
+        tracks, log = stitch_identity_tracks(frames, "HO", cache_file=cache)
+        assert cache.exists()
+        loaded_tracks, loaded_log = stitch_identity_tracks(frames, "HO",
+                                                           cache_file=cache)
+        assert len(loaded_tracks) == len(tracks)
+        for a, b in zip(tracks, loaded_tracks):
+            assert b.shape == a.shape          # (n, 3) arrays, not nested lists
+            np.testing.assert_allclose(a, b)
+        assert loaded_log == log
+
+    def test_different_parameters_raise(self, water_frames, tmp_path):
+        from chempiler.segmentation import stitch_identity_tracks
+        frames = water_frames[:100]
+        cache = tmp_path / "stitch.json"
+        stitch_identity_tracks(frames, "HO", cache_file=cache)
+        with pytest.raises(ValueError, match="different stitch_identity_tracks"):
+            stitch_identity_tracks(frames, "HO", max_gap=10, cache_file=cache)
+        with pytest.raises(ValueError, match="different stitch_identity_tracks"):
+            stitch_identity_tracks(water_frames[:80], "HO", cache_file=cache)

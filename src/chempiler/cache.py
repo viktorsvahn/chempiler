@@ -170,3 +170,34 @@ def load_cache(path):
             frames.append(f)
 
     return frames
+
+
+def source_n_frames(filename):
+    """Number of frames in a trajectory file, or None if it cannot be had cheaply.
+
+    Used to tell a complete cache from one written while the run was still
+    being appended to: :func:`make_cache_key` covers the build parameters and
+    the trajectory's *path*, not its length, so a cache built halfway through
+    a run would otherwise be served for ever.
+
+    Only formats whose length is an index lookup are counted -- ASE's own
+    ``.traj``. Anything else returns None rather than parse the whole file on
+    a cache hit, which is the cost the cache exists to avoid.
+
+    Parameters
+    ----------
+    filename : str
+
+    Returns
+    -------
+    int or None
+    """
+    if not str(filename).endswith(".traj"):
+        return None
+    try:
+        from ase.io.trajectory import Trajectory
+
+        with Trajectory(filename) as traj:
+            return len(traj)
+    except Exception:
+        return None

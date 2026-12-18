@@ -1,29 +1,46 @@
 """High-level analysis functions for tracking chemical state changes.
 
-Each function wraps the generic Tracker (or the per-frame track_state loop for
-analyses where the entity set can change between frames) with chemistry-specific
-entity and state definitions.
+Each function wraps the per-frame ``_track_state`` loop -- which calls
+``entity_fn`` on every frame, so entities that appear or disappear
+mid-trajectory are handled -- with chemistry-specific entity and state
+definitions.
 
 Functions
 ---------
-atom_hop               Track mobile ions hopping between host atoms.
 ligand_exchange        Track changes in molecular formula over time.
 coordination_dynamics  Track changes in coordination environment over time.
-hop_species_distances  Distance from each hop site to nearest molecule of a given formula.
+
+These follow *molecules* and their perceived environments. Atoms hopping
+between hosts are not tracked here: that is
+:func:`chempiler.defect.host_exchange` for every tracked atom, and
+:func:`chempiler.defect.defect_track` for a single defect's identity.
+Both are defined geometrically and share one commitment filter
+(:func:`chempiler.defect.commit_identity`), so they agree with each other
+in a way a second, independent implementation here would not.
 """
 
 import numpy as np
-from chempiler.core.tracker import Tracker
-from chempiler.core.state_field import nearest_host
+from chempiler.core.diskcache import cached_json, param_key, retuple
 from chempiler.selectors import atoms, molecules
+
+
+def _restore_states(result):
+    """Undo what JSON flattened in a tracker result dict.
+
+    ``transitions`` is a list of tuples whose state entries may themselves be
+    tuples (a coordination environment), and ``residence_times`` is an array.
+    """
+    out = dict(result)
+    out["transitions"] = [retuple(t) for t in result["transitions"]]
+    out["residence_times"] = np.asarray(result["residence_times"])
+    return out
 
 
 def _track_state(frames, entities_per_frame, state_fn, mode="generic"):
     """Generic per-frame state tracker for analyses with changing entity sets.
 
-    Unlike Tracker.track, entity_fn is called on every frame, so entities that
-    appear or disappear mid-trajectory (e.g., newly formed molecules) are
-    handled correctly.
+    entity_fn is called on every frame, so entities that appear or disappear
+    mid-trajectory (e.g., newly formed molecules) are handled correctly.
 
     Parameters
     ----------
@@ -75,46 +92,7 @@ def _track_state(frames, entities_per_frame, state_fn, mode="generic"):
     }
 
 
-def atom_hop(frames, tracked="H", host="O", cutoff=1.25, persistence=1):
-    """Track atoms of one species hopping between atoms of another species.
-
-    The state of each tracked atom is the index of its nearest host atom within
-    *cutoff*. A hop is recorded when this index changes. Works for any mobile
-    species: proton transfer (H/O), lithium hopping (Li/O), etc.
-
-    Parameters
-    ----------
-    frames : list of Frame
-    tracked : str
-        Element symbol of the mobile species (e.g. ``"H"``).
-    host : str
-        Element symbol of the host species (e.g. ``"O"``).
-    cutoff : float
-        Distance cutoff in Ångström for considering a bond.
-    persistence : int
-        Minimum consecutive frames the new state must hold before a transition
-        is recorded. Increase to suppress sub-picosecond rattling.
-
-    Returns
-    -------
-    dict with keys:
-        transitions     : list of (frame_idx, tracked_atom_idx, from_host_idx, to_host_idx)
-        n_transitions   : int
-        residence_times : numpy.ndarray
-    """
-    engine = Tracker(frames)
-    syms = frames[0].symbols
-
-    def entity_fn(frames):
-        return np.array([i for i, s in enumerate(syms) if s == tracked], dtype=np.int32)
-
-    def state_fn(frame, atom_idx):
-        return nearest_host(frame, atom_idx, host, cutoff)
-
-    return engine.track(entity_fn, state_fn, persistence=persistence)
-
-
-def ligand_exchange(frames, formulas=None):
+def ligand_exchange(frames, formulas=None, cache_file=None):
     """Track changes in molecular formula for each molecule over time.
 
     A transition is recorded whenever a molecule's formula changes, which
@@ -126,6 +104,12 @@ def ligand_exchange(frames, formulas=None):
     formulas : list of str, optional
         Restrict tracking to molecules with these formulas. If None, all
         molecules are tracked.
+    cache_file : str or Path, optional
+        Path to a JSON file. If it exists, the result is loaded from it
+        instead of recomputed; otherwise it is computed and saved there.
+        *formulas* and the number of frames are stored and checked on load,
+        so a cache from a different call or trajectory raises rather than
+        being reused.
 
     Returns
     -------
@@ -134,7 +118,21 @@ def ligand_exchange(frames, formulas=None):
         transitions     : list of (frame_idx, mol_idx, from_formula, to_formula)
         n_transitions   : int
         residence_times : numpy.ndarray
+
+    Raises
+    ------
+    ValueError
+        If *cache_file* exists but was computed with different parameters.
     """
+    if cache_file is not None:
+        key = param_key(formulas=None if formulas is None else list(formulas),
+                        n_frames=len(frames))
+        return cached_json(
+            cache_file, key, 'ligand_exchange', 'ligand-exchange',
+            lambda: ligand_exchange(frames, formulas=formulas),
+            restore=_restore_states,
+        )
+
     def entities(frame):
         if formulas is None:
             return molecules(frame)
@@ -149,7 +147,7 @@ def ligand_exchange(frames, formulas=None):
     return _track_state(frames, entities, state_fn, mode="ligand_exchange")
 
 
-def coordination_dynamics(frames, atom_symbol="O"):
+def coordination_dynamics(frames, atom_symbol="O", cache_file=None):
     """Track changes in the coordination environment of each atom over time.
 
     The state of each atom is the sorted tuple of element symbols of all atoms
@@ -161,6 +159,12 @@ def coordination_dynamics(frames, atom_symbol="O"):
     frames : list of Frame
     atom_symbol : str
         Element to track (e.g. ``"O"`` to follow oxygen coordination).
+    cache_file : str or Path, optional
+        Path to a JSON file. If it exists, the result is loaded from it
+        instead of recomputed; otherwise it is computed and saved there.
+        *atom_symbol* and the number of frames are stored and checked on
+        load, so a cache from a different call or trajectory raises rather
+        than being reused.
 
     Returns
     -------
@@ -169,7 +173,20 @@ def coordination_dynamics(frames, atom_symbol="O"):
         transitions     : list of (frame_idx, atom_idx, from_env, to_env)
         n_transitions   : int
         residence_times : numpy.ndarray
+
+    Raises
+    ------
+    ValueError
+        If *cache_file* exists but was computed with different parameters.
     """
+    if cache_file is not None:
+        key = param_key(atom_symbol=atom_symbol, n_frames=len(frames))
+        return cached_json(
+            cache_file, key, 'coordination_dynamics', 'coordination',
+            lambda: coordination_dynamics(frames, atom_symbol=atom_symbol),
+            restore=_restore_states,
+        )
+
     def entities(frame):
         return atoms(frame, atom_symbol)
 
@@ -183,75 +200,3 @@ def coordination_dynamics(frames, atom_symbol="O"):
     return _track_state(frames, entities, state_fn, mode="coordination")
 
 
-def hop_species_distances(frames, hop_result, formula="HO", reference="H"):
-    """Distance from each hop site to the nearest molecule of a given formula.
-
-    For each hop event in *hop_result*, the function checks whether *formula*
-    is present in that frame. If it is, the distance from the reference position
-    to the nearest molecule of that formula is recorded. Hops where the target
-    species is absent are skipped.
-
-    Parameters
-    ----------
-    frames : list of Frame
-    hop_result : dict
-        Output of ``atom_hop``.
-    formula : str
-        Formula of the target species to measure against (e.g. ``"HO"``).
-    reference : {"H", "from", "to"}
-        Position used as the hop site:
-        ``"H"``    — hopping atom position (default);
-        ``"from"`` — donor host atom position;
-        ``"to"``   — acceptor host atom position.
-
-    Returns
-    -------
-    dict with keys:
-        distances       : numpy.ndarray — one distance per measured hop (Å)
-        mean            : float — mean distance (nan if no hops measured)
-        n_measured      : int — hops where *formula* was present
-        n_hops_total    : int — total hop events in *hop_result*
-
-    Examples
-    --------
-    >>> hops = atom_hop(frames, tracked="H", host="O", cutoff=1.25)
-    >>> d = hop_species_distances(frames, hops, formula="HO")
-    >>> print(f"Mean H→HO distance: {d['mean']:.2f} Å  (n={d['n_measured']})")
-    """
-    distances = []
-
-    for frame_idx, h_idx, from_o, to_o in hop_result["transitions"]:
-        frame = frames[frame_idx]
-        mol_ids = frame.formula_to_mols.get(formula)
-        if not mol_ids:
-            continue
-
-        if reference == "H":
-            ref_pos = frame.positions[h_idx]
-        elif reference == "from":
-            if from_o is None:
-                continue
-            ref_pos = frame.positions[from_o]
-        elif reference == "to":
-            if to_o is None:
-                continue
-            ref_pos = frame.positions[to_o]
-        else:
-            raise ValueError(f"reference must be 'H', 'from', or 'to', got {reference!r}")
-
-        target_coms = np.array([frame.coms[m] for m in mol_ids])
-        diffs = target_coms - ref_pos
-
-        if frame.atoms.get_pbc().any():
-            cell = np.asarray(frame.atoms.get_cell())
-            diffs -= np.round(diffs @ np.linalg.inv(cell)) @ cell
-
-        distances.append(float(np.linalg.norm(diffs, axis=1).min()))
-
-    distances = np.array(distances)
-    return {
-        "distances": distances,
-        "mean": float(distances.mean()) if len(distances) > 0 else float("nan"),
-        "n_measured": len(distances),
-        "n_hops_total": hop_result["n_transitions"],
-    }

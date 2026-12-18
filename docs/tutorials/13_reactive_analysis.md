@@ -162,6 +162,21 @@ Both `center` and `target` accept the same selector syntax as `tdf.rdf()`.
 
 ---
 
+## Caching
+
+`bond_events` re-runs bond perception on every sampled frame, and
+`frames_at_distance` an all-pairs distance search; both take a `cache_file`:
+
+```python
+events = traj.bond_events(stride=1, cache_file="bond_events.json")
+hits = traj.frames_at_distance("O", "O", 3.3, 3.7, cache_file="shell2_hits.json")
+```
+
+`stride`, the selectors, the distance window and the trajectory's bond scale are stored
+in the file and checked on load.
+
+---
+
 ## Next steps
 
 - [03 — RDF](03_rdf.md): `plot_rdf` with structure insets

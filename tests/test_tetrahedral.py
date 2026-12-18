@@ -180,3 +180,40 @@ class TestTetrahedralIntegration:
         subset = water_frames[:30]
         q = tetrahedral_order(subset)
         assert len(q) == len(subset)
+
+
+# ============================================================
+# result caching — tetrahedral_order(cache_file=...)
+# ============================================================
+
+class TestTetrahedralCache:
+
+    def test_round_trip(self, tmp_path):
+        frames = [perfect_tet_frame()] * 4
+        cache = tmp_path / "q.json"
+        q = tetrahedral_order(frames, cache_file=cache)
+        assert cache.exists()
+        np.testing.assert_allclose(q, tetrahedral_order(frames, cache_file=cache))
+
+    def test_different_parameters_raise(self, tmp_path):
+        frames = [perfect_tet_frame()] * 4
+        cache = tmp_path / "q.json"
+        tetrahedral_order(frames, cache_file=cache)
+        with pytest.raises(ValueError, match="different tetrahedral_order"):
+            tetrahedral_order(frames, rcut=2.5, cache_file=cache)
+        with pytest.raises(ValueError, match="different tetrahedral_order"):
+            tetrahedral_order(frames, element="H", cache_file=cache)
+
+    def test_cache_from_another_trajectory_raises(self, tmp_path):
+        cache = tmp_path / "q.json"
+        tetrahedral_order([perfect_tet_frame()] * 4, cache_file=cache)
+        with pytest.raises(ValueError, match="different tetrahedral_order"):
+            tetrahedral_order([perfect_tet_frame()] * 3, cache_file=cache)
+
+    def test_nan_frames_survive_the_round_trip(self, tmp_path):
+        """A frame with too few neighbours is NaN, which JSON stores as null."""
+        cache = tmp_path / "q.json"
+        frames = [random_o_frame()] * 2
+        q = tetrahedral_order(frames, rcut=0.5, cache_file=cache)
+        assert np.isnan(q).all()
+        assert np.isnan(tetrahedral_order(frames, rcut=0.5, cache_file=cache)).all()

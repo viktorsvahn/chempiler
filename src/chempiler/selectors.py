@@ -2,7 +2,7 @@
 
 All functions return NumPy int32 arrays of indices into the atom or molecule
 lists of a Frame. These are the building blocks for entity_fn and state_fn
-callables used by Tracker and the analysis functions in state_engine.
+callables used by the analysis functions in state_engine.
 """
 
 import numpy as np

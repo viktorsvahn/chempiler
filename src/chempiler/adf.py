@@ -4,7 +4,7 @@ from ase.geometry import find_mic
 
 
 def adf(frames, center="O", neighbors="H", formula=None,
-        bins=90, angle_range=(80, 140)):
+        bins=90, angle_range=(80, 140), cache_file=None):
     """Distribution of (neighbors–center–neighbors) bond angles.
 
     For H-O-H angles in water::
@@ -24,6 +24,13 @@ def adf(frames, center="O", neighbors="H", formula=None,
         Number of histogram bins.
     angle_range : tuple of (float, float)
         Angular range in degrees.
+    cache_file : str or Path, optional
+        Path to a JSON file. If it exists, the distribution is loaded from it
+        instead of recomputed; otherwise it is computed and saved there.
+        Every call parameter, and the number of frames, is stored and checked
+        on load -- a cache from a different call or trajectory raises rather
+        than being reused. Use one *cache_file* per distinct call (e.g. one
+        per formula).
 
     Returns
     -------
@@ -31,7 +38,25 @@ def adf(frames, center="O", neighbors="H", formula=None,
         Bin centres in degrees.
     density : numpy.ndarray
         Probability density (integrates to 1 over *angle_range*).
+
+    Raises
+    ------
+    ValueError
+        If *cache_file* exists but was computed with different parameters.
     """
+    if cache_file is not None:
+        from .core.diskcache import cached_arrays, param_key
+
+        key = param_key(center=center, neighbors=neighbors, formula=formula,
+                        bins=int(bins),
+                        angle_range=[float(a) for a in angle_range],
+                        n_frames=len(frames))
+        return cached_arrays(
+            cache_file, key, 'adf', 'ADF', ('angles', 'density'),
+            lambda: adf(frames, center=center, neighbors=neighbors,
+                        formula=formula, bins=bins, angle_range=angle_range),
+        )
+
     all_angles = []
 
     for frame in frames:
