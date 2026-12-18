@@ -17,11 +17,6 @@ from .hbond import (HBondCounts, HBondCriterion, HBOND_CRITERIA,
                     DEFAULT_HBOND_MODE, LEGACY_COUNT_R_HA,
                     hbond_criterion, hbond_count,
                     hbond_acf, hbonds_at)
-from .hemibond import (HemibondCounts, HemibondCriterion, HEMIBOND_CRITERIA,
-                       DEFAULT_HEMIBOND_MODE, DIAGNOSTIC_ANGLES,
-                       hemibond_criterion, hemibond_geometry,
-                       hemibonds_in_frame, defect_hemibonds, wrap_degrees,
-                       HemibondProfile, hemibond_profile, isotropic_reference)
 from .colours import ELEM_COLOR, elem_color, elem_radius, draw_atom_2d, draw_molecule_2d
 from .core.statistics import (estimate_autocorrelation_time, confidence_halfwidth,
                               blocked_stderr)
@@ -45,11 +40,6 @@ __all__ = ["CalcResultsWriter", "ChempilerTrajectory", "plot_rdf", "rdf_shells",
            "DEFAULT_HBOND_MODE", "LEGACY_COUNT_R_HA",
            "hbond_criterion", "hbond_count",
            "hbond_acf", "hbonds_at",
-           "HemibondCounts", "HemibondCriterion", "HEMIBOND_CRITERIA",
-           "DEFAULT_HEMIBOND_MODE", "DIAGNOSTIC_ANGLES",
-           "hemibond_criterion", "hemibond_geometry",
-           "hemibonds_in_frame", "defect_hemibonds", "wrap_degrees",
-           "HemibondProfile", "hemibond_profile", "isotropic_reference",
            "ELEM_COLOR", "elem_color", "elem_radius", "draw_atom_2d", "draw_molecule_2d",
            "estimate_autocorrelation_time", "confidence_halfwidth", "blocked_stderr",
            "load_result",

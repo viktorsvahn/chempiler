@@ -1573,32 +1573,6 @@ class ChempilerTrajectory:
                              angle_min=angle_min, mode=mode, verbose=verbose,
                              cache_file=cache_file)
 
-    def defect_hemibonds(self, identity, mode=None, verbose=True,
-                         cache_file=None, **overrides):
-        """Hemibonds made by the defect, per frame.
-
-        Takes either the :class:`~chempiler.defect.DefectIdentity` or the
-        :class:`~chempiler.defect.DefectTrack` it was filtered into.
-        *mode* selects the definition; see :mod:`chempiler.hemibond` for
-        what its bounds mean. Delegates to
-        :func:`chempiler.hemibond.defect_hemibonds`.
-        """
-        from .hemibond import defect_hemibonds
-        return defect_hemibonds(self.frames, identity, mode=mode,
-                                verbose=verbose, cache_file=cache_file,
-                                **overrides)
-
-    def hemibond_profile(self, identity, edges, mode=None, verbose=True,
-                         cache_file=None, **overrides):
-        """The hemibond criterion resolved in the O*...O_w distance.
-
-        Delegates to :func:`chempiler.hemibond.hemibond_profile`.
-        """
-        from .hemibond import hemibond_profile
-        return hemibond_profile(self.frames, identity, edges, mode=mode,
-                                verbose=verbose, cache_file=cache_file,
-                                **overrides)
-
     def defect_contacts(self, identity, r_max=2.5):
         """Distance-only count of foreign tracked atoms near the defect.
 
